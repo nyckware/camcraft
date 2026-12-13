@@ -1,0 +1,721 @@
+pub mod adb;
+
+use crate::media::{process_pcm_s16le, NativeH264Decoder, RawYuv420Frame};
+use crate::outputs::vcam_linux::{
+    detect_linux_distro, discover_v4l2_devices, has_camcraft_v4l2_device,
+    is_permanent_vcam_installed, is_v4l2loopback_module_installed, setup_or_install_vcam,
+    LinuxV4l2Camera,
+};
+use crate::outputs::vmic_linux::{ensure_camcraft_virtual_mic, LinuxPulseVirtualMic};
+use crate::outputs::{VirtualCamera, VirtualMic};
+use crate::protocol::{ControlMessage, Packet, PacketType, StreamSettings, FLAG_AUDIO_OPUS};
+use crate::state::{
+    BackendEvent, ConnectionState, PreviewFrame, TelemetrySnapshot, UiCommand, VcamSetupMode,
+};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+
+fn now_micros() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
+}
+
+pub async fn run_backend_loop(
+    mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
+    evt_tx: mpsc::UnboundedSender<BackendEvent>,
+    frame_tx: std::sync::mpsc::SyncSender<PreviewFrame>,
+    egui_ctx: egui::Context,
+) {
+    let mut current_settings = StreamSettings::default();
+    let mut local_audio_gain: f32 = 1.0;
+    let mut local_audio_muted: bool = false;
+    let mut active_vcam: Option<Box<dyn VirtualCamera>> = None;
+    let mut active_vmic: Option<Box<dyn VirtualMic>> = None;
+    let mut test_pattern_enabled = false;
+    let mut test_tick: u64 = 0;
+
+    let distro_info = detect_linux_distro();
+    let (vcam_done_tx, mut vcam_done_rx) = mpsc::unbounded_channel::<Result<String, String>>();
+
+    let mut tcp_writer: Option<tokio::net::tcp::OwnedWriteHalf> = None;
+    let (net_pkt_tx, mut net_pkt_rx) = mpsc::channel::<Result<Packet, String>>(256);
+    let mut reader_abort: Option<tokio::task::AbortHandle> = None;
+
+    let mut decoder: Option<NativeH264Decoder> = None;
+    let mut last_keyframe_req: Option<Instant> = None;
+    let mut telemetry = TelemetrySnapshot::default();
+    let mut pcm_scratch = Vec::with_capacity(4096);
+
+    refresh_system_devices(
+        &evt_tx,
+        &mut active_vcam,
+        &mut active_vmic,
+        &distro_info,
+        true,
+    )
+    .await;
+    egui_ctx.request_repaint();
+
+    let mut tick_interval = tokio::time::interval(Duration::from_millis(33));
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(1));
+    let mut last_ping_sent: Option<(u64, Instant)> = None;
+
+    loop {
+        tokio::select! {
+            Some(cmd) = cmd_rx.recv() => {
+                match cmd {
+                    UiCommand::RefreshSystemDevices => {
+                        refresh_system_devices(
+                            &evt_tx,
+                            &mut active_vcam,
+                            &mut active_vmic,
+                            &distro_info,
+                            false,
+                        ).await;
+                        egui_ctx.request_repaint();
+                    }
+                    UiCommand::SetupVirtualCamera { mode, install_missing_package } => {
+                        let permanent = matches!(mode, VcamSetupMode::PermanentOnBoot);
+                        let action_desc = match (install_missing_package, permanent) {
+                            (true, true) => "Instalando v4l2loopback en el sistema y configurando cámara permanente...",
+                            (true, false) => "Instalando v4l2loopback en el sistema e iniciando cámara para esta sesión...",
+                            (false, true) => "Configurando cámara virtual permanente al arranque...",
+                            (false, false) => "Iniciando cámara virtual para la sesión actual...",
+                        };
+                        let _ = evt_tx.send(BackendEvent::Log(action_desc.to_string()));
+                        let _ = evt_tx.send(BackendEvent::VirtualCameraSetupProgress(
+                            "Esperando contraseña de administrador (Polkit)...".to_string()
+                        ));
+                        egui_ctx.request_repaint();
+
+                        let evt_tx_clone = evt_tx.clone();
+                        let ctx_clone = egui_ctx.clone();
+                        let done_tx = vcam_done_tx.clone();
+                        let distro_clone = distro_info.clone();
+
+                        tokio::spawn(async move {
+                            let res = setup_or_install_vcam(
+                                install_missing_package,
+                                permanent,
+                                &distro_clone,
+                                |line| {
+                                    let _ = evt_tx_clone.send(BackendEvent::Log(line.clone()));
+                                    let _ = evt_tx_clone.send(BackendEvent::VirtualCameraSetupProgress(line));
+                                    ctx_clone.request_repaint();
+                                },
+                            )
+                            .await;
+
+                            match res {
+                                Ok(()) => {
+                                    let ok_msg = if permanent {
+                                        "Cámara virtual instalada y configurada de forma permanente.".to_string()
+                                    } else {
+                                        "Cámara virtual instalada y activa para esta sesión.".to_string()
+                                    };
+                                    let _ = done_tx.send(Ok(ok_msg));
+                                }
+                                Err(e) => {
+                                    let _ = done_tx.send(Err(format!("{e}")));
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::SelectVirtualCamera { device_path } => {
+                        active_vcam = None;
+                        if let Some(path) = device_path {
+                            match LinuxV4l2Camera::open(&path) {
+                                Ok(cam) => {
+                                    let _ = evt_tx.send(BackendEvent::Log(format!("Cámara virtual seleccionada: {path}")));
+                                    active_vcam = Some(Box::new(cam));
+                                }
+                                Err(e) => {
+                                    let _ = evt_tx.send(BackendEvent::Log(format!("Error abriendo {path}: {e}")));
+                                }
+                            }
+                        }
+                        egui_ctx.request_repaint();
+                    }
+                    UiCommand::SetTestPattern(enabled) => {
+                        test_pattern_enabled = enabled;
+                        let msg = if enabled {
+                            "Patrón de prueba activado (enviando a vista previa y v4l2loopback)"
+                        } else {
+                            "Patrón de prueba detenido"
+                        };
+                        let _ = evt_tx.send(BackendEvent::Log(msg.to_string()));
+                        egui_ctx.request_repaint();
+                    }
+                    UiCommand::SetLocalAudioGain { gain, muted } => {
+                        local_audio_gain = gain;
+                        local_audio_muted = muted;
+                    }
+                    UiCommand::ConnectUsb { serial, port, auto_launch_app } => {
+                        disconnect_current(&mut tcp_writer, &mut reader_abort, &mut decoder);
+
+                        let resolved_serial = match resolve_usb_target(serial, &evt_tx).await {
+                            Ok(s) => s,
+                            Err(msg) => {
+                                let _ = evt_tx.send(BackendEvent::ConnectionChanged(ConnectionState::Error(msg.clone())));
+                                let _ = evt_tx.send(BackendEvent::Log(format!("USB ADB: {msg}")));
+                                egui_ctx.request_repaint();
+                                continue;
+                            }
+                        };
+
+                        let label = format!("USB ({})", resolved_serial.as_deref().unwrap_or("auto"));
+                        let _ = evt_tx.send(BackendEvent::ConnectionChanged(ConnectionState::Connecting(label.clone())));
+                        egui_ctx.request_repaint();
+
+                        if auto_launch_app {
+                            let _ = evt_tx.send(BackendEvent::Log(
+                                "Iniciando CamCraft automáticamente en el teléfono por USB...".to_string(),
+                            ));
+                            egui_ctx.request_repaint();
+                            match adb::launch_android_app(resolved_serial.as_deref()).await {
+                                Ok(()) => {
+                                    tokio::time::sleep(Duration::from_millis(350)).await;
+                                }
+                                Err(e) => {
+                                    let _ = evt_tx.send(BackendEvent::Log(format!(
+                                        "Aviso al auto-iniciar app Android: {e} (intentando conectar igualmente...)"
+                                    )));
+                                }
+                            }
+                        }
+
+                        match adb::setup_usb_forward(resolved_serial.as_deref(), port).await {
+                            Ok(()) => {
+                                let addr = format!("127.0.0.1:{port}");
+                                let max_attempts = if auto_launch_app { 6 } else { 2 };
+                                connect_tcp(
+                                    &addr,
+                                    &label,
+                                    max_attempts,
+                                    &current_settings,
+                                    &mut tcp_writer,
+                                    &mut reader_abort,
+                                    &mut decoder,
+                                    &mut telemetry,
+                                    &net_pkt_tx,
+                                    &evt_tx,
+                                ).await;
+                            }
+                            Err(e) => {
+                                let msg = format!("{e}");
+                                let _ = evt_tx.send(BackendEvent::ConnectionChanged(ConnectionState::Error(msg.clone())));
+                                let _ = evt_tx.send(BackendEvent::Log(format!("Error USB ADB: {msg}")));
+                            }
+                        }
+                        egui_ctx.request_repaint();
+                    }
+                    UiCommand::ConnectWifi { host, port } => {
+                        disconnect_current(&mut tcp_writer, &mut reader_abort, &mut decoder);
+                        let addr = format!("{}:{port}", host.trim());
+                        let label = format!("Wi-Fi ({addr})");
+                        let _ = evt_tx.send(BackendEvent::ConnectionChanged(ConnectionState::Connecting(label.clone())));
+                        egui_ctx.request_repaint();
+
+                        connect_tcp(
+                            &addr,
+                            &label,
+                            1,
+                            &current_settings,
+                            &mut tcp_writer,
+                            &mut reader_abort,
+                            &mut decoder,
+                            &mut telemetry,
+                            &net_pkt_tx,
+                            &evt_tx,
+                        ).await;
+                        egui_ctx.request_repaint();
+                    }
+                    UiCommand::Disconnect => {
+                        disconnect_current(&mut tcp_writer, &mut reader_abort, &mut decoder);
+                        let _ = evt_tx.send(BackendEvent::ConnectionChanged(ConnectionState::Disconnected));
+                        let _ = evt_tx.send(BackendEvent::Log("Desconectado.".to_string()));
+                        egui_ctx.request_repaint();
+                    }
+                    UiCommand::UpdateSettings(new_settings) => {
+                        let res_or_cam_changed = new_settings.width != current_settings.width
+                            || new_settings.height != current_settings.height
+                            || new_settings.camera_id != current_settings.camera_id;
+                        current_settings = new_settings.clone();
+
+                        if res_or_cam_changed && tcp_writer.is_some() {
+                            decoder = NativeH264Decoder::new().ok();
+                        }
+
+                        if let Some(writer) = tcp_writer.as_mut() {
+                            let msg = ControlMessage::ApplySettings { settings: new_settings };
+                            if let Ok(pkt) = Packet::control(&msg, now_micros()) {
+                                let _ = pkt.write_to(writer).await;
+                            }
+                        }
+                    }
+                    UiCommand::TriggerAutofocus => {
+                        if let Some(writer) = tcp_writer.as_mut() {
+                            if let Ok(pkt) = Packet::control(&ControlMessage::TriggerAutofocus, now_micros()) {
+                                let _ = pkt.write_to(writer).await;
+                            }
+                        }
+                    }
+                    UiCommand::RequestKeyframe => {
+                        if let Some(writer) = tcp_writer.as_mut() {
+                            if let Ok(pkt) = Packet::control(&ControlMessage::RequestKeyframe, now_micros()) {
+                                let _ = pkt.write_to(writer).await;
+                            }
+                        }
+                    }
+                }
+            }
+
+            Some(vcam_res) = vcam_done_rx.recv() => {
+                refresh_system_devices(
+                    &evt_tx,
+                    &mut active_vcam,
+                    &mut active_vmic,
+                    &distro_info,
+                    false,
+                ).await;
+                match vcam_res {
+                    Ok(msg) => {
+                        let _ = evt_tx.send(BackendEvent::Log(msg.clone()));
+                        let _ = evt_tx.send(BackendEvent::VirtualCameraSetupFinished {
+                            success: true,
+                            message: msg,
+                        });
+                    }
+                    Err(err_msg) => {
+                        let _ = evt_tx.send(BackendEvent::Log(format!(
+                            "Error en instalación/activación de cámara virtual: {err_msg}"
+                        )));
+                        let _ = evt_tx.send(BackendEvent::VirtualCameraSetupFinished {
+                            success: false,
+                            message: err_msg,
+                        });
+                    }
+                }
+                egui_ctx.request_repaint();
+            }
+
+            Some(pkt_res) = net_pkt_rx.recv() => {
+                match pkt_res {
+                    Ok(pkt) => {
+                        match pkt.header.packet_type {
+                            PacketType::VideoH264 => {
+                                telemetry.received_video_packets += 1;
+                                if decoder.is_none() {
+                                    match NativeH264Decoder::new() {
+                                        Ok(d) => decoder = Some(d),
+                                        Err(e) => {
+                                            let _ = evt_tx.send(BackendEvent::Log(format!("Error iniciando decodificador OpenH264: {e}")));
+                                        }
+                                    }
+                                }
+                                if let Some(dec) = decoder.as_mut() {
+                                    match dec.decode_packet(&pkt.payload) {
+                                        Ok(Some(yuv)) => {
+                                            dispatch_video_frame(
+                                                &yuv,
+                                                &current_settings,
+                                                &mut active_vcam,
+                                                &frame_tx,
+                                                &evt_tx,
+                                                &egui_ctx,
+                                            );
+                                        }
+                                        Ok(None) => {}
+                                        Err(_) => {
+                                            let can_request = last_keyframe_req
+                                                .map_or(true, |t| t.elapsed() >= Duration::from_millis(500));
+                                            if can_request {
+                                                last_keyframe_req = Some(Instant::now());
+                                                if let Some(writer) = tcp_writer.as_mut() {
+                                                    if let Ok(req) = Packet::control(&ControlMessage::RequestKeyframe, now_micros()) {
+                                                        let _ = req.write_to(writer).await;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            PacketType::AudioFrame => {
+                                telemetry.received_audio_packets += 1;
+                                if (pkt.header.flags & FLAG_AUDIO_OPUS) == 0 {
+                                    let peak = process_pcm_s16le(
+                                        &pkt.payload,
+                                        local_audio_gain,
+                                        local_audio_muted || !current_settings.audio_enabled,
+                                        &mut pcm_scratch,
+                                    );
+                                    telemetry.audio_peak_level = peak;
+                                    if let Some(vmic) = active_vmic.as_mut() {
+                                        let _ = vmic.write_pcm_s16le_48k_mono(&pcm_scratch);
+                                    }
+                                }
+                            }
+                            PacketType::ControlJson => {
+                                if let Ok(ctrl) = serde_json::from_slice::<ControlMessage>(&pkt.payload) {
+                                    match ctrl {
+                                        ControlMessage::DeviceHello { device_model, cameras, .. } => {
+                                            telemetry.device_model = Some(device_model.clone());
+                                            let _ = evt_tx.send(BackendEvent::Log(format!("Teléfono sincronizado: {device_model}")));
+                                            let _ = evt_tx.send(BackendEvent::DeviceCapabilities { device_model, cameras });
+                                            let _ = evt_tx.send(BackendEvent::TelemetryUpdated(telemetry.clone()));
+                                            egui_ctx.request_repaint();
+                                        }
+                                        ControlMessage::Telemetry {
+                                            battery_percent,
+                                            charging,
+                                            device_temp_c,
+                                            actual_fps,
+                                            video_bitrate_kbps,
+                                        } => {
+                                            telemetry.battery_percent = Some(battery_percent);
+                                            telemetry.charging = charging;
+                                            telemetry.device_temp_c = Some(device_temp_c);
+                                            telemetry.actual_fps = actual_fps;
+                                            telemetry.video_bitrate_kbps = video_bitrate_kbps;
+                                            let _ = evt_tx.send(BackendEvent::TelemetryUpdated(telemetry.clone()));
+                                            egui_ctx.request_repaint();
+                                        }
+                                        ControlMessage::ApplySettings { settings } => {
+                                            let res_or_cam_changed = settings.width != current_settings.width
+                                                || settings.height != current_settings.height
+                                                || settings.camera_id != current_settings.camera_id;
+                                            current_settings = settings.clone();
+                                            if res_or_cam_changed {
+                                                decoder = NativeH264Decoder::new().ok();
+                                            }
+                                            let _ = evt_tx.send(BackendEvent::SettingsSyncedFromDevice(settings));
+                                            let _ = evt_tx.send(BackendEvent::Log(
+                                                "Ajustes actualizados desde el teléfono.".to_string(),
+                                            ));
+                                            egui_ctx.request_repaint();
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            PacketType::Ping => {
+                                if let Some(writer) = tcp_writer.as_mut() {
+                                    let pong = Packet::pong(pkt.header.timestamp_us);
+                                    let _ = pong.write_to(writer).await;
+                                }
+                            }
+                            PacketType::Pong => {
+                                if let Some((sent_ts, sent_inst)) = last_ping_sent {
+                                    if pkt.header.timestamp_us == sent_ts {
+                                        telemetry.rtt_ms = Some(sent_inst.elapsed().as_secs_f32() * 1000.0);
+                                        let _ = evt_tx.send(BackendEvent::TelemetryUpdated(telemetry.clone()));
+                                        egui_ctx.request_repaint();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(err_msg) => {
+                        disconnect_current(&mut tcp_writer, &mut reader_abort, &mut decoder);
+                        let _ = evt_tx.send(BackendEvent::ConnectionChanged(ConnectionState::Disconnected));
+                        let _ = evt_tx.send(BackendEvent::Log(format!("Conexión finalizada: {err_msg}")));
+                        egui_ctx.request_repaint();
+                    }
+                }
+            }
+
+            _ = tick_interval.tick() => {
+                if tcp_writer.is_none() && test_pattern_enabled {
+                    test_tick = test_tick.wrapping_add(1);
+                    let yuv = RawYuv420Frame::generate_test_pattern(
+                        current_settings.width as usize,
+                        current_settings.height as usize,
+                        test_tick,
+                    );
+                    dispatch_video_frame(
+                        &yuv,
+                        &current_settings,
+                        &mut active_vcam,
+                        &frame_tx,
+                        &evt_tx,
+                        &egui_ctx,
+                    );
+                }
+            }
+
+            _ = ping_interval.tick() => {
+                if let Some(writer) = tcp_writer.as_mut() {
+                    let ts = now_micros();
+                    last_ping_sent = Some((ts, Instant::now()));
+                    let _ = Packet::ping(ts).write_to(writer).await;
+                    let _ = evt_tx.send(BackendEvent::TelemetryUpdated(telemetry.clone()));
+                    egui_ctx.request_repaint();
+                }
+            }
+        }
+    }
+}
+
+async fn resolve_usb_target(
+    preferred_serial: Option<String>,
+    evt_tx: &mpsc::UnboundedSender<BackendEvent>,
+) -> Result<Option<String>, String> {
+    let devs = adb::list_adb_devices()
+        .await
+        .map_err(|e| format!("No se pudo consultar ADB: {e}"))?;
+    let _ = evt_tx.send(BackendEvent::AdbDevicesUpdated(devs.clone()));
+
+    if devs.is_empty() {
+        return Err(
+            "No se detectó ningún teléfono por USB. Conecta el cable y activa Depuración USB."
+                .to_string(),
+        );
+    }
+
+    let chosen = if let Some(pref) = preferred_serial {
+        devs.iter().find(|d| d.serial == pref).cloned()
+    } else {
+        devs.first().cloned()
+    }
+    .or_else(|| devs.first().cloned());
+
+    if let Some(dev) = chosen {
+        if dev.state == "unauthorized" {
+            return Err(format!(
+                "El teléfono {} está 'unauthorized'. Desbloquéalo y acepta el permiso de Depuración USB.",
+                dev.model
+            ));
+        }
+        if dev.state != "device" {
+            return Err(format!(
+                "El teléfono {} está en estado '{}'.",
+                dev.model, dev.state
+            ));
+        }
+        Ok(Some(dev.serial))
+    } else {
+        Ok(None)
+    }
+}
+
+fn dispatch_video_frame(
+    yuv: &RawYuv420Frame,
+    settings: &StreamSettings,
+    active_vcam: &mut Option<Box<dyn VirtualCamera>>,
+    frame_tx: &std::sync::mpsc::SyncSender<PreviewFrame>,
+    evt_tx: &mpsc::UnboundedSender<BackendEvent>,
+    egui_ctx: &egui::Context,
+) {
+    let rot = settings.rotation_deg;
+    let mirror_h = settings.mirror_horizontal;
+    let mirror_v = settings.mirror_vertical;
+
+    if let Some(vcam) = active_vcam.as_mut() {
+        let (v_w, v_h, yuyv) = yuv.to_yuyv(rot, mirror_h, mirror_v);
+        if let Err(e) = vcam
+            .configure(v_w, v_h)
+            .and_then(|_| vcam.write_yuyv_frame(&yuyv))
+        {
+            let _ = evt_tx.send(BackendEvent::Log(format!(
+                "Desactivando salida V4L2 ({}) por error: {e}",
+                vcam.device_path()
+            )));
+            *active_vcam = None;
+        }
+    }
+
+    let (out_w, out_h, rgba) = yuv.to_rgba(rot, mirror_h, mirror_v);
+    let _ = frame_tx.try_send(PreviewFrame {
+        width: out_w,
+        height: out_h,
+        rgba,
+    });
+    egui_ctx.request_repaint();
+}
+
+async fn refresh_system_devices(
+    evt_tx: &mpsc::UnboundedSender<BackendEvent>,
+    active_vcam: &mut Option<Box<dyn VirtualCamera>>,
+    active_vmic: &mut Option<Box<dyn VirtualMic>>,
+    distro: &crate::outputs::vcam_linux::DistroDetection,
+    prompt_if_vcam_missing: bool,
+) {
+    match adb::list_adb_devices().await {
+        Ok(devs) => {
+            let _ = evt_tx.send(BackendEvent::AdbDevicesUpdated(devs));
+        }
+        Err(e) => {
+            let _ = evt_tx.send(BackendEvent::Log(format!("ADB no disponible: {e}")));
+            let _ = evt_tx.send(BackendEvent::AdbDevicesUpdated(Vec::new()));
+        }
+    }
+
+    let vcams = discover_v4l2_devices();
+    let camcraft_vcam_present = has_camcraft_v4l2_device(&vcams);
+    let module_installed = if camcraft_vcam_present {
+        true
+    } else {
+        is_v4l2loopback_module_installed().await
+    };
+    let permanent_installed = is_permanent_vcam_installed();
+
+    if active_vcam.is_none() {
+        if let Some(camcraft_dev) = vcams
+            .iter()
+            .find(|d| d.name.to_lowercase().contains("camcraft"))
+        {
+            if let Ok(opened) = LinuxV4l2Camera::open(&camcraft_dev.path) {
+                let _ = evt_tx.send(BackendEvent::Log(format!(
+                    "Cámara virtual activa: {} ({})",
+                    camcraft_dev.path, camcraft_dev.name
+                )));
+                *active_vcam = Some(Box::new(opened));
+            }
+        }
+    }
+
+    let _ = evt_tx.send(BackendEvent::VirtualCamerasUpdated {
+        devices: vcams,
+        camcraft_vcam_present,
+        module_installed,
+        permanent_installed,
+        distro: distro.clone(),
+    });
+
+    if prompt_if_vcam_missing && !camcraft_vcam_present {
+        let _ = evt_tx.send(BackendEvent::PromptVirtualCameraSetup);
+    }
+
+    let vmic_present = ensure_camcraft_virtual_mic().unwrap_or(false);
+    if vmic_present && active_vmic.as_ref().map_or(true, |m| !m.is_active()) {
+        if let Ok(mic) = LinuxPulseVirtualMic::try_start() {
+            if mic.is_active() {
+                let _ = evt_tx.send(BackendEvent::Log(
+                    "Micrófono virtual 'CamCraft Mic' listo automáticamente.".to_string(),
+                ));
+                *active_vmic = Some(Box::new(mic));
+            }
+        }
+    }
+    let _ = evt_tx.send(BackendEvent::VirtualMicStatus(vmic_present));
+}
+
+fn disconnect_current(
+    tcp_writer: &mut Option<tokio::net::tcp::OwnedWriteHalf>,
+    reader_abort: &mut Option<tokio::task::AbortHandle>,
+    decoder: &mut Option<NativeH264Decoder>,
+) {
+    *tcp_writer = None;
+    if let Some(handle) = reader_abort.take() {
+        handle.abort();
+    }
+    *decoder = None;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_tcp(
+    addr: &str,
+    label: &str,
+    max_attempts: usize,
+    settings: &StreamSettings,
+    tcp_writer: &mut Option<tokio::net::tcp::OwnedWriteHalf>,
+    reader_abort: &mut Option<tokio::task::AbortHandle>,
+    decoder: &mut Option<NativeH264Decoder>,
+    telemetry: &mut TelemetrySnapshot,
+    net_pkt_tx: &mpsc::Sender<Result<Packet, String>>,
+    evt_tx: &mpsc::UnboundedSender<BackendEvent>,
+) {
+    let attempts = max_attempts.max(1);
+    let mut last_err = String::new();
+
+    for attempt in 1..=attempts {
+        match tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                let (mut read_half, mut write_half) = stream.into_split();
+
+                let init_msg = ControlMessage::ApplySettings {
+                    settings: settings.clone(),
+                };
+                if let Ok(pkt) = Packet::control(&init_msg, now_micros()) {
+                    if let Err(e) = pkt.write_to(&mut write_half).await {
+                        last_err = format!("Error enviando handshake inicial: {e}");
+                        if attempt < attempts {
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+
+                match tokio::time::timeout(
+                    Duration::from_millis(2000),
+                    Packet::read_from(&mut read_half),
+                )
+                .await
+                {
+                    Ok(Ok(first_pkt)) => {
+                        *telemetry = TelemetrySnapshot::default();
+                        *decoder = NativeH264Decoder::new().ok();
+                        *tcp_writer = Some(write_half);
+
+                        let tx_clone = net_pkt_tx.clone();
+                        let join = tokio::spawn(async move {
+                            if tx_clone.send(Ok(first_pkt)).await.is_err() {
+                                return;
+                            }
+                            loop {
+                                match Packet::read_from(&mut read_half).await {
+                                    Ok(pkt) => {
+                                        if tx_clone.send(Ok(pkt)).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = tx_clone.send(Err(e.to_string())).await;
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                        *reader_abort = Some(join.abort_handle());
+
+                        let _ = evt_tx.send(BackendEvent::ConnectionChanged(
+                            ConnectionState::Connected(label.to_string()),
+                        ));
+                        let _ = evt_tx.send(BackendEvent::Log(format!(
+                            "Conectado exitosamente a {label}"
+                        )));
+                        return;
+                    }
+                    Ok(Err(e)) => {
+                        last_err = format!("El servidor del teléfono aún no responde ({e})");
+                    }
+                    Err(_) => {
+                        last_err =
+                            "Tiempo de espera agotado esperando saludo del teléfono".to_string();
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                last_err = format!("No se pudo conectar a {addr}: {e}");
+            }
+            Err(_) => {
+                last_err = format!("Tiempo de espera agotado conectando a {addr}");
+            }
+        }
+
+        if attempt < attempts {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+    }
+
+    let _ = evt_tx.send(BackendEvent::ConnectionChanged(ConnectionState::Error(
+        last_err.clone(),
+    )));
+    let _ = evt_tx.send(BackendEvent::Log(last_err));
+}
