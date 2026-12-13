@@ -58,7 +58,7 @@ jobs:
         working-directory: pc-app
         run: cargo build --release --target x86_64-pc-windows-msvc
 
-      - name: Package Windows executable & DirectShow DLL
+      - name: Package Windows portable bundle & Inno Setup installer
         shell: pwsh
         run: |
           $ver = "${{ steps.ver.outputs.version }}"
@@ -67,12 +67,14 @@ jobs:
           Copy-Item "pc-app/target/x86_64-pc-windows-msvc/release/camcraft-pc.exe" "dist/win-bundle/camcraft-pc.exe"
           Copy-Item "windows-vcam/camcraft-vcam.dll" "dist/win-bundle/camcraft-vcam.dll"
           Compress-Archive -Path "dist/win-bundle/*" -DestinationPath "dist/camcraft-$ver-windows-x86_64.zip" -Force
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$ver" "windows-vcam\installer.iss"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: camcraft-windows-x86_64
           path: |
+            dist/CamCraft-Setup-${{ steps.ver.outputs.version }}-x86_64.exe
             dist/camcraft-pc-${{ steps.ver.outputs.version }}-windows-x86_64.exe
             dist/camcraft-${{ steps.ver.outputs.version }}-windows-x86_64.zip
 
@@ -84,4 +86,4 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           $ver = "${{ steps.ver.outputs.version }}"
-          gh release upload $tag "dist/camcraft-pc-$ver-windows-x86_64.exe" "dist/camcraft-$ver-windows-x86_64.zip" --clobber
+          gh release upload $tag "dist/CamCraft-Setup-$ver-x86_64.exe" "dist/camcraft-pc-$ver-windows-x86_64.exe" "dist/camcraft-$ver-windows-x86_64.zip" --clobber

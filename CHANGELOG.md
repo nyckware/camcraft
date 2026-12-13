@@ -11,7 +11,8 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
   - **Cámara virtual DirectShow (`windows-vcam/camcraft-vcam.dll`):** filtro fuente en espacio de usuario conectado por memoria compartida YUY2 (`Local\CamCraftVcamFrame_v1`) con registro directo desde la app (`regsvr32` con UAC).
   - **Micrófono virtual WASAPI (`outputs/vmic_windows.rs`):** salida nativa por WASAPI con detección automática de **VB-Cable** / **VoiceMeeter** y botón de descarga directa si no está instalado.
   - Configuración persistente en `%APPDATA%\CamCraft\settings.json`, detección de `adb.exe`, icono oficial (`assets/icon.ico`), metadatos (`build.rs` + `windows_subsystem = "windows"`) y actualizador automático para `.exe`.
-  - Workflow de **GitHub Actions** (`.github/workflows/build-windows.yml`) que compila `camcraft-vcam.dll` + `camcraft-pc.exe`, empaqueta `camcraft-<version>-windows-x86_64.zip` y los adjunta automáticamente en cada Release.
+  - **Instalador de Windows (Inno Setup):** genera `CamCraft-Setup-<version>-x86_64.exe` en Español/Inglés, instala en `Program Files\CamCraft`, registra automáticamente `camcraft-vcam.dll` (y la desregistra al desinstalar) y crea accesos directos.
+  - Workflow de **GitHub Actions** (`.github/workflows/build-windows.yml`) que compila `camcraft-vcam.dll` + `camcraft-pc.exe`, genera el instalador y el ZIP portable, y los adjunta automáticamente en cada Release.
 
 ## [0.1.4] - 2026-12-13
 
