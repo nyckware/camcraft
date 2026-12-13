@@ -27,6 +27,7 @@ pub struct CamCraftApp {
     mode: ConnectionMode,
     wifi_host: String,
     port: u16,
+    port_input: String,
     pairing_pin: String,
     auto_launch_usb: bool,
     connection_state: ConnectionState,
@@ -144,6 +145,7 @@ impl CamCraftApp {
             mode,
             wifi_host: initial_config.wifi_host,
             port: initial_config.port,
+            port_input: initial_config.port.to_string(),
             pairing_pin: initial_config.pairing_pin,
             auto_launch_usb: initial_config.auto_launch_usb,
             connection_state: ConnectionState::Disconnected,
@@ -958,11 +960,23 @@ impl CamCraftApp {
             }
 
             ui.label(lang.pick("Puerto:", "Port:"));
-            if ui
-                .add(egui::DragValue::new(&mut self.port).range(1024..=65535))
-                .changed()
-            {
-                self.mark_dirty();
+            let port_resp = ui.add(
+                egui::TextEdit::singleline(&mut self.port_input)
+                    .desired_width(54.0)
+                    .char_limit(5)
+                    .hint_text("7878"),
+            );
+            if port_resp.changed() {
+                self.port_input.retain(|c| c.is_ascii_digit());
+                if let Ok(parsed) = self.port_input.parse::<u16>() {
+                    if parsed >= 1024 {
+                        self.port = parsed;
+                        self.mark_dirty();
+                    }
+                }
+            }
+            if port_resp.lost_focus() {
+                self.port_input = self.port.to_string();
             }
 
             ui.label("PIN:");
