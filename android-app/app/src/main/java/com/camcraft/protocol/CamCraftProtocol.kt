@@ -158,7 +158,10 @@ data class StreamSettings(
     val rotationDeg: Int = 0,
     val mirrorHorizontal: Boolean = false,
     val mirrorVertical: Boolean = false,
-    val audioEnabled: Boolean = true
+    val audioEnabled: Boolean = true,
+    val whiteBalance: String = "auto",
+    val videoStabilization: Boolean = true,
+    val blackScreen: Boolean = false
 ) {
     fun toApplySettingsJson(): ByteArray {
         return JSONObject()
@@ -176,6 +179,9 @@ data class StreamSettings(
             .put("mirror_horizontal", mirrorHorizontal)
             .put("mirror_vertical", mirrorVertical)
             .put("audio_enabled", audioEnabled)
+            .put("white_balance", whiteBalance)
+            .put("video_stabilization", videoStabilization)
+            .put("black_screen", blackScreen)
             .toString()
             .toByteArray(Charsets.UTF_8)
     }
@@ -194,7 +200,10 @@ data class StreamSettings(
             rotationDeg = obj.optInt("rotation_deg", 0),
             mirrorHorizontal = obj.optBoolean("mirror_horizontal", false),
             mirrorVertical = obj.optBoolean("mirror_vertical", false),
-            audioEnabled = obj.optBoolean("audio_enabled", true)
+            audioEnabled = obj.optBoolean("audio_enabled", true),
+            whiteBalance = obj.optString("white_balance", "auto"),
+            videoStabilization = obj.optBoolean("video_stabilization", true),
+            blackScreen = obj.optBoolean("black_screen", false)
         )
     }
 }

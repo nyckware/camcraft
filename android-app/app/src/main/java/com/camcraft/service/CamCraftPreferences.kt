@@ -13,6 +13,8 @@ object CamCraftPreferences {
 
     private const val KEY_LANGUAGE = "language"
     private const val KEY_PREVIEW_ENABLED = "preview_enabled"
+    private const val KEY_GRID_ENABLED = "grid_enabled"
+    private const val KEY_LEVEL_ENABLED = "level_enabled"
     private const val KEY_PAIRING_PIN = "pairing_pin"
     private const val KEY_USB_ONLY_MODE = "usb_only_mode"
     private const val KEY_CAMERA_ID = "camera_id"
@@ -27,6 +29,8 @@ object CamCraftPreferences {
     private const val KEY_MIRROR_H = "mirror_horizontal"
     private const val KEY_MIRROR_V = "mirror_vertical"
     private const val KEY_AUDIO_ENABLED = "audio_enabled"
+    private const val KEY_WHITE_BALANCE = "white_balance"
+    private const val KEY_VIDEO_STABILIZATION = "video_stabilization"
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -46,6 +50,22 @@ object CamCraftPreferences {
 
     fun savePreviewEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_PREVIEW_ENABLED, enabled).apply()
+    }
+
+    fun loadGridEnabled(context: Context): Boolean {
+        return prefs(context).getBoolean(KEY_GRID_ENABLED, false)
+    }
+
+    fun saveGridEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_GRID_ENABLED, enabled).apply()
+    }
+
+    fun loadLevelEnabled(context: Context): Boolean {
+        return prefs(context).getBoolean(KEY_LEVEL_ENABLED, false)
+    }
+
+    fun saveLevelEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_LEVEL_ENABLED, enabled).apply()
     }
 
     fun loadOrCreatePin(context: Context): String {
@@ -91,7 +111,9 @@ object CamCraftPreferences {
             rotationDeg = safeRot,
             mirrorHorizontal = p.getBoolean(KEY_MIRROR_H, def.mirrorHorizontal),
             mirrorVertical = p.getBoolean(KEY_MIRROR_V, def.mirrorVertical),
-            audioEnabled = p.getBoolean(KEY_AUDIO_ENABLED, def.audioEnabled)
+            audioEnabled = p.getBoolean(KEY_AUDIO_ENABLED, def.audioEnabled),
+            whiteBalance = p.getString(KEY_WHITE_BALANCE, def.whiteBalance) ?: def.whiteBalance,
+            videoStabilization = p.getBoolean(KEY_VIDEO_STABILIZATION, def.videoStabilization)
         )
     }
 
@@ -109,6 +131,8 @@ object CamCraftPreferences {
             .putBoolean(KEY_MIRROR_H, settings.mirrorHorizontal)
             .putBoolean(KEY_MIRROR_V, settings.mirrorVertical)
             .putBoolean(KEY_AUDIO_ENABLED, settings.audioEnabled)
+            .putString(KEY_WHITE_BALANCE, settings.whiteBalance)
+            .putBoolean(KEY_VIDEO_STABILIZATION, settings.videoStabilization)
             .apply()
     }
 }

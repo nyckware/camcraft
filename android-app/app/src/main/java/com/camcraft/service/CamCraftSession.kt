@@ -41,6 +41,12 @@ object CamCraftSession {
     private val _previewEnabled = MutableStateFlow(true)
     val previewEnabled = _previewEnabled.asStateFlow()
 
+    private val _gridEnabled = MutableStateFlow(false)
+    val gridEnabled = _gridEnabled.asStateFlow()
+
+    private val _levelEnabled = MutableStateFlow(false)
+    val levelEnabled = _levelEnabled.asStateFlow()
+
     private val _language = MutableStateFlow(AppLang.detectSystem())
     val language = _language.asStateFlow()
 
@@ -59,6 +65,8 @@ object CamCraftSession {
         if (!prefsLoaded) {
             _language.value = CamCraftPreferences.loadLanguage(ctx)
             _previewEnabled.value = CamCraftPreferences.loadPreviewEnabled(ctx)
+            _gridEnabled.value = CamCraftPreferences.loadGridEnabled(ctx)
+            _levelEnabled.value = CamCraftPreferences.loadLevelEnabled(ctx)
             _settings.value = CamCraftPreferences.loadSettings(ctx)
             _pairingPin.value = CamCraftPreferences.loadOrCreatePin(ctx)
             _usbOnlyMode.value = CamCraftPreferences.loadUsbOnlyMode(ctx)
@@ -79,6 +87,18 @@ object CamCraftSession {
         ensureInitialized(context)
         _language.value = lang
         CamCraftPreferences.saveLanguage(context, lang)
+    }
+
+    fun setGridEnabled(context: Context, enabled: Boolean) {
+        ensureInitialized(context)
+        _gridEnabled.value = enabled
+        CamCraftPreferences.saveGridEnabled(context, enabled)
+    }
+
+    fun setLevelEnabled(context: Context, enabled: Boolean) {
+        ensureInitialized(context)
+        _levelEnabled.value = enabled
+        CamCraftPreferences.saveLevelEnabled(context, enabled)
     }
 
     fun regeneratePin(context: Context) {

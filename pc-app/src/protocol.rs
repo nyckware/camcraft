@@ -247,6 +247,9 @@ pub struct StreamSettings {
     pub mirror_horizontal: bool,
     pub mirror_vertical: bool,
     pub audio_enabled: bool,
+    pub white_balance: String,
+    pub video_stabilization: bool,
+    pub black_screen: bool,
 }
 
 impl Default for StreamSettings {
@@ -265,6 +268,9 @@ impl Default for StreamSettings {
             mirror_horizontal: false,
             mirror_vertical: false,
             audio_enabled: true,
+            white_balance: "auto".to_string(),
+            video_stabilization: true,
+            black_screen: false,
         }
     }
 }

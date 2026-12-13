@@ -1,12 +1,17 @@
 package com.camcraft
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Matrix
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
@@ -14,6 +19,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Surface
 import android.view.TextureView
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -24,8 +30,10 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -37,7 +45,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -57,9 +67,12 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 class MainActivity : ComponentActivity() {
 
@@ -174,6 +187,8 @@ private fun CamCraftFullScreenHud(
     val isRunning by StreamingForegroundService.isRunning.collectAsState()
     val connectedPeer by StreamingForegroundService.connectedPeer.collectAsState()
     val previewEnabled by CamCraftSession.previewEnabled.collectAsState()
+    val gridEnabled by CamCraftSession.gridEnabled.collectAsState()
+    val levelEnabled by CamCraftSession.levelEnabled.collectAsState()
     val cameras by CamCraftSession.availableCameras.collectAsState()
     val settings by CamCraftSession.settings.collectAsState()
     val lang by CamCraftSession.language.collectAsState()
@@ -181,6 +196,7 @@ private fun CamCraftFullScreenHud(
     val usbOnlyMode by CamCraftSession.usbOnlyMode.collectAsState()
 
     var sidebarOpen by remember { mutableStateOf(false) }
+    val blackScreenMode = settings.blackScreen
     var localIp by remember { mutableStateOf(findLocalIpv4Address(lang)) }
     var permissionDeniedMsg by remember { mutableStateOf<String?>(null) }
     var pendingGoal by remember { mutableStateOf(PendingPermissionGoal.NONE) }
@@ -246,6 +262,28 @@ private fun CamCraftFullScreenHud(
         }
     }
 
+    LaunchedEffect(blackScreenMode) {
+        if (blackScreenMode) {
+            sidebarOpen = false
+        }
+    }
+
+    DisposableEffect(blackScreenMode) {
+        val window = (context as? Activity)?.window
+        if (blackScreenMode && window != null) {
+            val attrs = window.attributes
+            attrs.screenBrightness = 0.01f
+            window.attributes = attrs
+        }
+        onDispose {
+            if (window != null) {
+                val attrs = window.attributes
+                attrs.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                window.attributes = attrs
+            }
+        }
+    }
+
     val activeCamera = cameras.firstOrNull { it.id == settings.cameraId }
     val hasFlash = activeCamera?.hasFlash ?: true
     val maxZoom = (activeCamera?.maxZoom ?: 8.0f).coerceAtLeast(1.0f)
@@ -256,13 +294,19 @@ private fun CamCraftFullScreenHud(
             .background(Color.Black)
     ) {
         // ==================== CAPA 0: CÁMARA A PANTALLA COMPLETA ====================
-        if (previewEnabled && cameraPermGranted) {
+        if (previewEnabled && cameraPermGranted && !blackScreenMode) {
             FullScreenCameraViewfinder(
                 settings = settings,
                 orientationKey = configuration.orientation,
                 onTapFocus = { CamCraftSession.triggerAutofocus() }
             )
-        } else {
+            if (gridEnabled) {
+                RuleOfThirdsGridOverlay()
+            }
+            if (levelEnabled) {
+                HorizonLevelOverlay(orientationKey = configuration.orientation)
+            }
+        } else if (!blackScreenMode) {
             Box(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center
@@ -425,6 +469,34 @@ private fun CamCraftFullScreenHud(
                         )
                     }
                 )
+
+                HudFrameButton(
+                    text = lang.pick("Guía 3×3", "3×3 Grid"),
+                    active = gridEnabled,
+                    onClick = {
+                        CamCraftSession.setGridEnabled(context, !gridEnabled)
+                    }
+                )
+
+                HudFrameButton(
+                    text = lang.pick("Nivel", "Level"),
+                    active = levelEnabled,
+                    onClick = {
+                        CamCraftSession.setLevelEnabled(context, !levelEnabled)
+                    }
+                )
+
+                HudFrameButton(
+                    text = lang.pick("Pantalla negra", "Black screen"),
+                    active = blackScreenMode,
+                    onClick = {
+                        sidebarOpen = false
+                        CamCraftSession.updateSettingsFromPhone(
+                            context,
+                            settings.copy(blackScreen = true)
+                        )
+                    }
+                )
             }
 
             permissionDeniedMsg?.let { msg ->
@@ -557,6 +629,169 @@ private fun CamCraftFullScreenHud(
                 onUpdate = { updated ->
                     CamCraftSession.updateSettingsFromPhone(context, updated)
                 }
+            )
+        }
+
+        // ==================== CAPA 3: PANTALLA NEGRA (AHORRO OLED) ====================
+        if (blackScreenMode) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+                    .pointerInput(settings) {
+                        detectTapGestures(
+                            onDoubleTap = {
+                                CamCraftSession.updateSettingsFromPhone(
+                                    context,
+                                    settings.copy(blackScreen = false)
+                                )
+                            }
+                        )
+                    },
+                contentAlignment = Alignment.BottomCenter
+            ) {
+                Text(
+                    text = lang.pick("Doble toque para salir", "Double tap to exit"),
+                    color = Color(0x38FFFFFF),
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier
+                        .systemBarsPadding()
+                        .padding(bottom = 24.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RuleOfThirdsGridOverlay() {
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        val w = size.width
+        val h = size.height
+        val x1 = w / 3f
+        val x2 = 2f * w / 3f
+        val y1 = h / 3f
+        val y2 = 2f * h / 3f
+
+        val shadowColor = Color(0x40000000)
+        val lineColor = Color(0x80FFFFFF)
+        val shadowStroke = 2.dp.toPx()
+        val lineStroke = 1.dp.toPx()
+
+        val lines = listOf(
+            Offset(x1, 0f) to Offset(x1, h),
+            Offset(x2, 0f) to Offset(x2, h),
+            Offset(0f, y1) to Offset(w, y1),
+            Offset(0f, y2) to Offset(w, y2),
+        )
+
+        for ((start, end) in lines) {
+            drawLine(color = shadowColor, start = start, end = end, strokeWidth = shadowStroke)
+            drawLine(color = lineColor, start = start, end = end, strokeWidth = lineStroke)
+        }
+    }
+}
+
+@Composable
+private fun HorizonLevelOverlay(orientationKey: Int) {
+    val context = LocalContext.current
+    var tiltDeg by remember { mutableFloatStateOf(0f) }
+
+    DisposableEffect(context, orientationKey) {
+        val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        val accel = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+
+        var smoothed = 0f
+        var initialized = false
+
+        val listener = object : SensorEventListener {
+            override fun onSensorChanged(event: SensorEvent) {
+                val ax = event.values[0]
+                val ay = event.values[1]
+                val rotation = displayManager?.getDisplay(android.view.Display.DEFAULT_DISPLAY)?.rotation
+                    ?: Surface.ROTATION_0
+
+                val (gx, gy) = when (rotation) {
+                    Surface.ROTATION_90 -> -ay to ax
+                    Surface.ROTATION_180 -> -ax to -ay
+                    Surface.ROTATION_270 -> ay to -ax
+                    else -> ax to ay
+                }
+
+                val rawDeg = Math.toDegrees(atan2(gx.toDouble(), gy.toDouble())).toFloat()
+                if (!initialized) {
+                    smoothed = rawDeg
+                    initialized = true
+                } else {
+                    var delta = rawDeg - smoothed
+                    if (delta > 180f) delta -= 360f
+                    if (delta < -180f) delta += 360f
+                    smoothed += delta * 0.18f
+                }
+                tiltDeg = smoothed
+            }
+
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+        }
+
+        if (accel != null) {
+            sensorManager.registerListener(listener, accel, SensorManager.SENSOR_DELAY_UI)
+        }
+        onDispose {
+            sensorManager?.unregisterListener(listener)
+        }
+    }
+
+    val isLevel = abs(tiltDeg) <= 1.5f
+    val activeColor = if (isLevel) Color(0xFF00E676) else Color(0xD9FFFFFF)
+    val refColor = Color(0x70FFFFFF)
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val cx = size.width / 2f
+            val cy = size.height / 2f
+            val halfSpan = min(size.width, size.height) * 0.22f
+            val refGap = halfSpan + 14.dp.toPx()
+            val refLen = 18.dp.toPx()
+            val shadowStroke = 3.dp.toPx()
+            val mainStroke = 2.dp.toPx()
+
+            // Marcas de referencia horizontales fijas a izquierda y derecha
+            val leftRefStart = Offset(cx - refGap - refLen, cy)
+            val leftRefEnd = Offset(cx - refGap, cy)
+            val rightRefStart = Offset(cx + refGap, cy)
+            val rightRefEnd = Offset(cx + refGap + refLen, cy)
+
+            drawLine(Color(0x55000000), leftRefStart, leftRefEnd, shadowStroke)
+            drawLine(refColor, leftRefStart, leftRefEnd, mainStroke)
+            drawLine(Color(0x55000000), rightRefStart, rightRefEnd, shadowStroke)
+            drawLine(refColor, rightRefStart, rightRefEnd, mainStroke)
+
+            // Barra dinámica de horizonte
+            val rad = Math.toRadians(tiltDeg.toDouble())
+            val dx = (cos(rad) * halfSpan).toFloat()
+            val dy = (sin(rad) * halfSpan).toFloat()
+            val start = Offset(cx - dx, cy - dy)
+            val end = Offset(cx + dx, cy + dy)
+
+            drawLine(Color(0x66000000), start, end, shadowStroke + 1.dp.toPx())
+            drawLine(activeColor, start, end, mainStroke + 0.5.dp.toPx())
+        }
+
+        Surface(
+            color = Color(0x66000000),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier
+                .align(Alignment.Center)
+                .offset(y = 26.dp)
+        ) {
+            Text(
+                text = String.format(Locale.US, "%+.1f°", tiltDeg),
+                color = activeColor,
+                fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.labelSmall,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
             )
         }
     }
@@ -945,6 +1180,38 @@ private fun AdvancedSettingsSidebar(
                 onValueChange = { ev -> onUpdate(settings.copy(exposureEv = ev.roundToInt())) },
                 valueRange = -4f..4f,
                 steps = 7
+            )
+
+            // 6b. Balance de blancos
+            Text(
+                text = lang.pick("Balance de blancos:", "White balance:"),
+                style = MaterialTheme.typography.labelLarge,
+                color = Color.LightGray
+            )
+            val wbOptions = listOf(
+                "auto" to "Auto",
+                "daylight" to lang.pick("Luz día", "Daylight"),
+                "cloudy" to lang.pick("Nublado", "Cloudy"),
+                "incandescent" to lang.pick("Tungsteno", "Incandescent"),
+                "fluorescent" to lang.pick("Fluorescente", "Fluorescent")
+            )
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                for ((value, label) in wbOptions) {
+                    FilterChip(
+                        selected = settings.whiteBalance == value,
+                        onClick = { onUpdate(settings.copy(whiteBalance = value)) },
+                        label = { Text(label) }
+                    )
+                }
+            }
+
+            SidebarSwitchRow(
+                title = lang.pick("Estabilización de video", "Video stabilization"),
+                checked = settings.videoStabilization,
+                onCheckedChange = { onUpdate(settings.copy(videoStabilization = it)) }
             )
 
             HorizontalDivider(color = HudBorderColor)

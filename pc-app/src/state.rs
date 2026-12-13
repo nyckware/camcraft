@@ -3,6 +3,7 @@ use crate::outputs::vcam_linux::DistroDetection;
 use crate::outputs::VirtualDeviceInfo;
 use crate::protocol::{CameraInfo, StreamSettings};
 use crate::transport::adb::AdbDevice;
+use crate::transport::mdns::WifiDevice;
 use crate::updater::AvailableUpdate;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +74,7 @@ pub enum UiCommand {
         gain: f32,
         muted: bool,
     },
+    SetAutoReconnect(bool),
     SelectVirtualCamera {
         device_path: Option<String>,
     },
@@ -87,6 +89,7 @@ pub enum UiCommand {
 pub enum BackendEvent {
     ConnectionChanged(ConnectionState),
     AdbDevicesUpdated(Vec<AdbDevice>),
+    WifiDevicesUpdated(Vec<WifiDevice>),
     VirtualCamerasUpdated {
         devices: Vec<VirtualDeviceInfo>,
         camcraft_vcam_present: bool,

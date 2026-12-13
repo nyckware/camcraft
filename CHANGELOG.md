@@ -4,6 +4,16 @@ Todos los cambios notables de CamCraft se documentan en este archivo.
 
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el versionado sigue [SemVer](https://semver.org/lang/es/).
 
+## [0.1.4] - 2026-12-13
+
+### Añadido
+- Cuadrícula de regla de los tercios (**Guía 3×3**) activable sobre el visor de cámara en Android (con botón debajo de **AF Auto** y estado persistente).
+- **Autodescubrimiento Wi-Fi (mDNS / Zeroconf)**: el teléfono anuncia `_camcraft._tcp` automáticamente en la red local (cuando no está en modo *Solo USB*) y la app de PC lista los dispositivos detectados para conectar sin escribir la IP.
+- **Reconexión automática** (USB y Wi-Fi) en la app de PC cuando se interrumpe la conexión, manteniendo la cámara virtual `v4l2loopback` activa (configurable desde `⚙ Configuración`).
+- **Indicador de nivel / horizonte** sobre el visor en Android usando el acelerómetro del teléfono, con color verde al estar nivelado (`±1.5°`) y estado persistente.
+- Modo **Pantalla negra** sincronizado entre PC y Android: oscurece la pantalla por completo, reduce el brillo al mínimo y desacopla el visor local sin interrumpir el video hacia la PC (activable/visible desde la PC y desde el teléfono, con doble toque para salir).
+- Controles de **Balance de blancos** (`Auto`, `Luz día`, `Nublado`, `Tungsteno`, `Fluorescente`) y **Estabilización de video** (OIS/EIS) sincronizados bidireccionalmente entre PC y Android.
+
 ## [0.1.3] - 2026-12-13
 
 ### Añadido

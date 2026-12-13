@@ -39,6 +39,7 @@ class CamCraftServer(
     private val writeLock = Any()
     private val controlTxExecutor = Executors.newSingleThreadExecutor()
     private val pendingSettingsToSync = AtomicReference<StreamSettings?>(null)
+    private val mdnsAdvertiser = MdnsAdvertiser(context)
 
     private val audioStreamer = AudioStreamer { pcmBytes, ptsUs ->
         sendPacketSafe(
@@ -65,12 +66,16 @@ class CamCraftServer(
         }
         serverSocket = srv
         serverRunning = true
+        if (!usbOnly) {
+            mdnsAdvertiser.start(port)
+        }
         Thread({ acceptLoop(srv) }, "CamCraftServerAccept").start()
         return true
     }
 
     fun stop() {
         serverRunning = false
+        mdnsAdvertiser.stop()
         closeActiveClient()
         try {
             serverSocket?.close()
