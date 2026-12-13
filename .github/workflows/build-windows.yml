@@ -50,9 +50,9 @@ jobs:
         run: |
           cl /LD /O2 /EHsc /std:c++17 camcraft_vcam.cpp /Fe:camcraft-vcam.dll /link /DEF:camcraft_vcam.def strmiids.lib ole32.lib oleaut32.lib advapi32.lib user32.lib
 
-      - name: Run unit tests (Windows)
+      - name: Run unit tests (Windows, release)
         working-directory: pc-app
-        run: cargo test --target x86_64-pc-windows-msvc
+        run: cargo test --release --target x86_64-pc-windows-msvc
 
       - name: Build Windows Release (.exe)
         working-directory: pc-app
