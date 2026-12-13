@@ -4,7 +4,7 @@ Todos los cambios notables de CamCraft se documentan en este archivo.
 
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el versionado sigue [SemVer](https://semver.org/lang/es/).
 
-## [Unreleased]
+## [0.1.5] - 2026-12-13
 
 ### Añadido
 - Soporte completo y compilación nativa para **Windows (`x86_64`)**:
