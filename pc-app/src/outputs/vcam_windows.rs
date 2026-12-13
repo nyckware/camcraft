@@ -39,8 +39,10 @@ struct SharedFrameHeader {
     timestamp_us: u64,
     max_payload: u32,
     data_len: u32,
-    reserved: [u8; 24],
+    reserved: [u8; 16],
 }
+
+const _: () = assert!(std::mem::size_of::<SharedFrameHeader>() == SHM_HEADER_LEN);
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -220,7 +222,7 @@ impl VirtualCamera for WindowsShmCamera {
             timestamp_us: ts_us,
             max_payload: SHM_MAX_PAYLOAD as u32,
             data_len: yuyv.len() as u32,
-            reserved: [0u8; 24],
+            reserved: [0u8; 16],
         };
 
         unsafe {

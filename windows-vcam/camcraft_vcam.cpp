@@ -49,7 +49,7 @@ struct SharedFrameHeader {
     uint64_t timestamp_us;
     uint32_t max_payload;
     uint32_t data_len;
-    uint8_t reserved[24];
+    uint8_t reserved[16];
 };
 #pragma pack(pop)
 
