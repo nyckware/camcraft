@@ -20,6 +20,7 @@ pub struct AppConfig {
     pub local_audio_gain: f32,
     pub local_audio_muted: bool,
     pub check_updates_on_startup: bool,
+    pub auto_reconnect: bool,
     pub show_event_log: bool,
     pub ui_scale: f32,
 }
@@ -37,6 +38,7 @@ impl Default for AppConfig {
             local_audio_gain: 1.0,
             local_audio_muted: false,
             check_updates_on_startup: true,
+            auto_reconnect: true,
             show_event_log: false,
             ui_scale: 1.0,
         }
@@ -65,6 +67,12 @@ impl AppConfig {
         s.exposure_ev = s.exposure_ev.clamp(-4, 4);
         if !matches!(s.rotation_deg, 0 | 90 | 180 | 270) {
             s.rotation_deg = 0;
+        }
+        if !matches!(
+            s.white_balance.as_str(),
+            "auto" | "daylight" | "cloudy" | "incandescent" | "fluorescent"
+        ) {
+            s.white_balance = "auto".to_string();
         }
 
         self.port = self.port.max(1024);
@@ -99,6 +107,7 @@ pub fn load_or_default() -> AppConfig {
     match loaded {
         Some(mut cfg) => {
             cfg.sanitize();
+            cfg.settings.black_screen = false;
             cfg
         }
         None => AppConfig::default(),

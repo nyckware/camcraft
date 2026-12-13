@@ -654,6 +654,50 @@ class CameraController(
                 builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, clampedEv)
             }
 
+            // Balance de blancos (AWB)
+            val awbModes =
+                chars.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES) ?: IntArray(0)
+            val desiredAwb = when (settings.whiteBalance.lowercase()) {
+                "daylight" -> CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT
+                "cloudy" -> CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT
+                "incandescent" -> CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT
+                "fluorescent" -> CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT
+                else -> CaptureRequest.CONTROL_AWB_MODE_AUTO
+            }
+            if (awbModes.contains(desiredAwb)) {
+                builder.set(CaptureRequest.CONTROL_AWB_MODE, desiredAwb)
+            } else if (awbModes.contains(CaptureRequest.CONTROL_AWB_MODE_AUTO)) {
+                builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+            }
+
+            // Estabilización de video (OIS + EIS según soporte del sensor)
+            val oisModes =
+                chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+                    ?: IntArray(0)
+            if (oisModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
+                builder.set(
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    if (settings.videoStabilization) {
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                    } else {
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+                    }
+                )
+            }
+            val eisModes =
+                chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+                    ?: IntArray(0)
+            if (eisModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)) {
+                builder.set(
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    if (settings.videoStabilization) {
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                    } else {
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                    }
+                )
+            }
+
             val maxZoom =
                 (chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1.0f)
                     .coerceAtLeast(1.0f)

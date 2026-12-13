@@ -10,16 +10,18 @@ Convierte tu teléfono Android en una **cámara web y micrófono virtual de baja
   - **Configuración integrada de dispositivos virtuales en Linux:**
     - Crea automáticamente el micrófono virtual **`CamCraft Mic`** en PipeWire/PulseAudio sin requerir permisos de administrador.
     - Detecta la distribución Linux (**Fedora**, **Debian/Ubuntu**, **Arch**, **openSUSE**) y ofrece instalar/activar **`CamCraft Camera` (`v4l2loopback`)** temporalmente o de forma permanente al arranque mediante Polkit (`pkexec`).
-  - **Auto-inicio por USB (`ADB`):** Despierta el teléfono, abre la aplicación y arranca el servidor de streaming automáticamente desde la PC al pulsar **Conectar**.
+  - **Auto-inicio por USB (`ADB`) y autodescubrimiento Wi-Fi (mDNS):** Despierta el teléfono, abre la aplicación y arranca el servidor de streaming automáticamente por USB al pulsar **Conectar**, o detecta teléfonos en la red Wi-Fi local sin escribir la IP.
+  - **Reconexión automática:** Reintenta reconectar por USB o Wi-Fi si la conexión se interrumpe, manteniendo activa la cámara virtual `v4l2loopback` (configurable en `⚙ Configuración`).
   - **Seguridad extremo a extremo:** Handshake **ECDH P-256** autenticado por **PIN de 6 dígitos** y cifrado **AES-256-GCM** en todo el tráfico de video, audio y control.
+  - **Control remoto de cámara:** Lente, resolución, FPS, bitrate, zoom, exposición EV, **balance de blancos**, **estabilización de video**, linterna, autoenfoque, rotación/espejo y modo **Pantalla negra** sincronizado con el teléfono.
   - **Configuración persistente:** Guarda automáticamente tus ajustes de cámara, conexión, PIN, audio, idioma, escala de interfaz y preferencias en `~/.config/camcraft/settings.json`.
   - **Ventana de Configuración (`⚙`):** Selector de idioma **Español / English**, ajuste de **tamaño de interfaz** (85%–175%), comprobación de **actualizaciones automáticas (GitHub Releases)** y sección **Acerca de** con enlace al repositorio.
   - **Registro de eventos opcional:** Panel inferior de logs oculto por defecto y activable desde la barra superior.
 - **Android version (`Kotlin` + `Jetpack Compose` + `Camera2` + `MediaCodec`):**
   - Codificación H.264 Baseline de baja latencia por hardware + captura de audio PCM a 48 kHz.
   - Visor de cámara a **pantalla completa** que rota automáticamente con la orientación física del teléfono.
-  - **HUD flotante translúcido** en los marcos (estado/IP, iniciar/detener, visor ON/OFF, micrófono, modo AF, zoom rápido, linterna, enfoque al tacto y cambio de lente) + **sidebar deslizable** para ajustes avanzados (resolución, FPS, bitrate, zoom fino, exposición EV, rotación y espejo).
-  - **Seguridad y modo "Solo USB":** Genera un **PIN de 6 dígitos** (regenerable en cualquier momento) para cifrar la sesión con **AES-256-GCM** y permite activar el modo **"Solo USB"** (`127.0.0.1`) para bloquear conexiones por Wi-Fi.
+  - **HUD flotante translúcido** en los marcos (estado/IP, iniciar/detener, visor ON/OFF, micrófono, modo AF, **Guía 3×3**, **Nivel** con acelerómetro, **Pantalla negra** con doble toque para salir, zoom rápido, linterna, enfoque al tacto y cambio de lente) + **sidebar deslizable** para ajustes avanzados (resolución, FPS, bitrate, zoom fino, exposición EV, **balance de blancos**, **estabilización de video**, rotación y espejo).
+  - **Seguridad, mDNS y modo "Solo USB":** Genera un **PIN de 6 dígitos** (regenerable en cualquier momento) para cifrar la sesión con **AES-256-GCM**, anuncia el dispositivo por **mDNS** en Wi-Fi y permite activar el modo **"Solo USB"** (`127.0.0.1`) para bloquear conexiones por Wi-Fi.
   - **Configuración persistente e idioma Español / English:** Guarda preferencias localmente en `SharedPreferences` y permite cambiar de idioma desde el sidebar.
   - **Sincronización bidireccional en tiempo real (`Teléfono <-> PC`):** Cualquier ajuste modificado en el teléfono actualiza al instante los controles de la PC y viceversa.
   - Servicio en primer plano (`ForegroundService`) para seguir transmitiendo incluso con la pantalla apagada o bloqueada.

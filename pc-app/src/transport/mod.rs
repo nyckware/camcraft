@@ -1,4 +1,5 @@
 pub mod adb;
+pub mod mdns;
 
 use crate::config::AppConfig;
 use crate::crypto::{CipherChannel, ClientHandshakeState};
@@ -39,6 +40,27 @@ impl EncryptedWriter {
     }
 }
 
+#[derive(Debug, Clone)]
+enum ReconnectTarget {
+    Usb {
+        serial: Option<String>,
+        port: u16,
+        pin: String,
+    },
+    Wifi {
+        host: String,
+        port: u16,
+        pin: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectOutcome {
+    Connected,
+    AuthFailed,
+    Failed,
+}
+
 pub async fn run_backend_loop(
     initial_config: AppConfig,
     mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
@@ -48,12 +70,17 @@ pub async fn run_backend_loop(
 ) {
     let mut lang: Lang = initial_config.lang();
     let mut current_settings = initial_config.settings;
+    let mut auto_reconnect: bool = initial_config.auto_reconnect;
+    let mut last_target: Option<ReconnectTarget> = None;
+    let mut reconnect_due: Option<Instant> = None;
     let mut local_audio_gain: f32 = initial_config.local_audio_gain;
     let mut local_audio_muted: bool = initial_config.local_audio_muted;
     let mut active_vcam: Option<Box<dyn VirtualCamera>> = None;
     let mut active_vmic: Option<Box<dyn VirtualMic>> = None;
     let mut test_pattern_enabled = false;
     let mut test_tick: u64 = 0;
+
+    mdns::spawn_mdns_browser(evt_tx.clone(), egui_ctx.clone());
 
     let distro_info = detect_linux_distro();
     let (vcam_done_tx, mut vcam_done_rx) = mpsc::unbounded_channel::<Result<String, String>>();
@@ -105,6 +132,12 @@ pub async fn run_backend_loop(
                 match cmd {
                     UiCommand::SetLanguage(new_lang) => {
                         lang = new_lang;
+                    }
+                    UiCommand::SetAutoReconnect(enabled) => {
+                        auto_reconnect = enabled;
+                        if !enabled {
+                            reconnect_due = None;
+                        }
                     }
                     UiCommand::RefreshSystemDevices => {
                         refresh_system_devices(
@@ -233,6 +266,8 @@ pub async fn run_backend_loop(
                     }
                     UiCommand::ConnectUsb { serial, port, pin, auto_launch_app } => {
                         disconnect_current(&mut tcp_writer, &mut reader_abort, &mut decoder);
+                        last_target = None;
+                        reconnect_due = None;
 
                         let resolved_serial = match resolve_usb_target(serial, lang, &evt_tx).await {
                             Ok(s) => s,
@@ -276,11 +311,12 @@ pub async fn run_backend_loop(
                             Ok(()) => {
                                 let addr = format!("127.0.0.1:{port}");
                                 let max_attempts = if auto_launch_app { 6 } else { 2 };
-                                connect_tcp(
+                                let outcome = connect_tcp(
                                     &addr,
                                     &label,
                                     &pin,
                                     max_attempts,
+                                    false,
                                     lang,
                                     &current_settings,
                                     &mut tcp_writer,
@@ -290,6 +326,13 @@ pub async fn run_backend_loop(
                                     &net_pkt_tx,
                                     &evt_tx,
                                 ).await;
+                                if outcome == ConnectOutcome::Connected {
+                                    last_target = Some(ReconnectTarget::Usb {
+                                        serial: resolved_serial,
+                                        port,
+                                        pin,
+                                    });
+                                }
                             }
                             Err(e) => {
                                 let msg = format!("{e}");
@@ -306,16 +349,19 @@ pub async fn run_backend_loop(
                     }
                     UiCommand::ConnectWifi { host, port, pin } => {
                         disconnect_current(&mut tcp_writer, &mut reader_abort, &mut decoder);
+                        last_target = None;
+                        reconnect_due = None;
                         let addr = format!("{}:{port}", host.trim());
                         let label = format!("Wi-Fi ({addr})");
                         let _ = evt_tx.send(BackendEvent::ConnectionChanged(ConnectionState::Connecting(label.clone())));
                         egui_ctx.request_repaint();
 
-                        connect_tcp(
+                        let outcome = connect_tcp(
                             &addr,
                             &label,
                             &pin,
                             1,
+                            false,
                             lang,
                             &current_settings,
                             &mut tcp_writer,
@@ -325,9 +371,18 @@ pub async fn run_backend_loop(
                             &net_pkt_tx,
                             &evt_tx,
                         ).await;
+                        if outcome == ConnectOutcome::Connected {
+                            last_target = Some(ReconnectTarget::Wifi {
+                                host: host.trim().to_string(),
+                                port,
+                                pin,
+                            });
+                        }
                         egui_ctx.request_repaint();
                     }
                     UiCommand::Disconnect => {
+                        last_target = None;
+                        reconnect_due = None;
                         disconnect_current(&mut tcp_writer, &mut reader_abort, &mut decoder);
                         let _ = evt_tx.send(BackendEvent::ConnectionChanged(ConnectionState::Disconnected));
                         let _ = evt_tx.send(BackendEvent::Log(
@@ -597,13 +652,28 @@ pub async fn run_backend_loop(
                     }
                     Err(err_msg) => {
                         disconnect_current(&mut tcp_writer, &mut reader_abort, &mut decoder);
-                        let _ = evt_tx.send(BackendEvent::ConnectionChanged(ConnectionState::Disconnected));
-                        let _ = evt_tx.send(BackendEvent::Log(tr!(
-                            lang,
-                            "Conexión finalizada: {}",
-                            "Connection closed: {}",
-                            err_msg
-                        )));
+                        if auto_reconnect && last_target.is_some() {
+                            reconnect_due = Some(Instant::now() + Duration::from_millis(2500));
+                            let _ = evt_tx.send(BackendEvent::ConnectionChanged(
+                                ConnectionState::Connecting(
+                                    lang.pick("Reconectando...", "Reconnecting...").to_string(),
+                                ),
+                            ));
+                            let _ = evt_tx.send(BackendEvent::Log(tr!(
+                                lang,
+                                "Conexión perdida ({}). Reintentando automáticamente...",
+                                "Connection lost ({}). Auto-reconnecting...",
+                                err_msg
+                            )));
+                        } else {
+                            let _ = evt_tx.send(BackendEvent::ConnectionChanged(ConnectionState::Disconnected));
+                            let _ = evt_tx.send(BackendEvent::Log(tr!(
+                                lang,
+                                "Conexión finalizada: {}",
+                                "Connection closed: {}",
+                                err_msg
+                            )));
+                        }
                         egui_ctx.request_repaint();
                     }
                 }
@@ -636,6 +706,73 @@ pub async fn run_backend_loop(
                     let _ = writer.send(&Packet::ping(ts)).await;
                     let _ = evt_tx.send(BackendEvent::TelemetryUpdated(telemetry.clone()));
                     egui_ctx.request_repaint();
+                } else if auto_reconnect {
+                    if let (Some(due), Some(target)) = (reconnect_due, last_target.clone()) {
+                        if Instant::now() >= due {
+                            let outcome = match target {
+                                ReconnectTarget::Usb { serial, port, pin } => {
+                                    match resolve_usb_target(serial, lang, &evt_tx).await {
+                                        Ok(resolved) => {
+                                            let label = format!("USB ({})", resolved.as_deref().unwrap_or("auto"));
+                                            if adb::setup_usb_forward(resolved.as_deref(), port, lang).await.is_ok() {
+                                                let addr = format!("127.0.0.1:{port}");
+                                                connect_tcp(
+                                                    &addr,
+                                                    &label,
+                                                    &pin,
+                                                    2,
+                                                    true,
+                                                    lang,
+                                                    &current_settings,
+                                                    &mut tcp_writer,
+                                                    &mut reader_abort,
+                                                    &mut decoder,
+                                                    &mut telemetry,
+                                                    &net_pkt_tx,
+                                                    &evt_tx,
+                                                ).await
+                                            } else {
+                                                ConnectOutcome::Failed
+                                            }
+                                        }
+                                        Err(_) => ConnectOutcome::Failed,
+                                    }
+                                }
+                                ReconnectTarget::Wifi { host, port, pin } => {
+                                    let addr = format!("{host}:{port}");
+                                    let label = format!("Wi-Fi ({addr})");
+                                    connect_tcp(
+                                        &addr,
+                                        &label,
+                                        &pin,
+                                        1,
+                                        true,
+                                        lang,
+                                        &current_settings,
+                                        &mut tcp_writer,
+                                        &mut reader_abort,
+                                        &mut decoder,
+                                        &mut telemetry,
+                                        &net_pkt_tx,
+                                        &evt_tx,
+                                    ).await
+                                }
+                            };
+                            match outcome {
+                                ConnectOutcome::Connected => {
+                                    reconnect_due = None;
+                                }
+                                ConnectOutcome::AuthFailed => {
+                                    last_target = None;
+                                    reconnect_due = None;
+                                }
+                                ConnectOutcome::Failed => {
+                                    reconnect_due = Some(Instant::now() + Duration::from_millis(2500));
+                                }
+                            }
+                            egui_ctx.request_repaint();
+                        }
+                    }
                 }
             }
         }
@@ -829,6 +966,7 @@ async fn connect_tcp(
     label: &str,
     pin: &str,
     max_attempts: usize,
+    silent_on_fail: bool,
     lang: Lang,
     settings: &StreamSettings,
     tcp_writer: &mut Option<EncryptedWriter>,
@@ -837,9 +975,10 @@ async fn connect_tcp(
     telemetry: &mut TelemetrySnapshot,
     net_pkt_tx: &mpsc::Sender<Result<Packet, String>>,
     evt_tx: &mpsc::UnboundedSender<BackendEvent>,
-) {
+) -> ConnectOutcome {
     let attempts = max_attempts.max(1);
     let mut last_err = String::new();
+    let mut auth_failed = false;
 
     for attempt in 1..=attempts {
         match tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(addr)).await {
@@ -921,6 +1060,7 @@ async fn connect_tcp(
                 {
                     Ok(Ok(pkt)) if pkt.header.packet_type == PacketType::AuthResult => pkt,
                     _ => {
+                        auth_failed = true;
                         last_err = lang
                             .pick(
                                 "PIN incorrecto o el teléfono cerró la conexión.",
@@ -934,6 +1074,7 @@ async fn connect_tcp(
                 let (mut tx_cipher, mut rx_cipher) = match hs.finish(&auth_result.payload) {
                     Ok(ch) => ch,
                     Err(_) => {
+                        auth_failed = true;
                         last_err = lang
                             .pick(
                                 "PIN incorrecto. Verifica el código de 6 dígitos en la app del teléfono.",
@@ -986,7 +1127,7 @@ async fn connect_tcp(
                     "Connected with AES-256-GCM encryption to {}",
                     label
                 )));
-                return;
+                return ConnectOutcome::Connected;
             }
             Ok(Err(e)) => {
                 last_err = tr!(
@@ -1012,8 +1153,15 @@ async fn connect_tcp(
         }
     }
 
-    let _ = evt_tx.send(BackendEvent::ConnectionChanged(ConnectionState::Error(
-        last_err.clone(),
-    )));
-    let _ = evt_tx.send(BackendEvent::Log(last_err));
+    if auth_failed || !silent_on_fail {
+        let _ = evt_tx.send(BackendEvent::ConnectionChanged(ConnectionState::Error(
+            last_err.clone(),
+        )));
+        let _ = evt_tx.send(BackendEvent::Log(last_err));
+    }
+    if auth_failed {
+        ConnectOutcome::AuthFailed
+    } else {
+        ConnectOutcome::Failed
+    }
 }

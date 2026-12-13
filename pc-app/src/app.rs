@@ -9,6 +9,7 @@ use crate::state::{
 };
 use crate::tr;
 use crate::transport::adb::AdbDevice;
+use crate::transport::mdns::WifiDevice;
 use crate::updater::{self, AvailableUpdate, UpdateInstallKind, CURRENT_VERSION, GITHUB_REPO};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -30,10 +31,12 @@ pub struct CamCraftApp {
     port_input: String,
     pairing_pin: String,
     auto_launch_usb: bool,
+    auto_reconnect: bool,
     connection_state: ConnectionState,
 
     adb_devices: Vec<AdbDevice>,
     selected_adb_serial: Option<String>,
+    wifi_devices: Vec<WifiDevice>,
 
     vcam_devices: Vec<VirtualDeviceInfo>,
     selected_vcam_path: Option<String>,
@@ -148,9 +151,11 @@ impl CamCraftApp {
             port_input: initial_config.port.to_string(),
             pairing_pin: initial_config.pairing_pin,
             auto_launch_usb: initial_config.auto_launch_usb,
+            auto_reconnect: initial_config.auto_reconnect,
             connection_state: ConnectionState::Disconnected,
             adb_devices: Vec::new(),
             selected_adb_serial: None,
+            wifi_devices: Vec::new(),
             vcam_devices: Vec::new(),
             selected_vcam_path: None,
             camcraft_vcam_present: false,
@@ -197,6 +202,7 @@ impl CamCraftApp {
             port: self.port,
             pairing_pin: self.pairing_pin.clone(),
             auto_launch_usb: self.auto_launch_usb,
+            auto_reconnect: self.auto_reconnect,
             local_audio_gain: self.local_audio_gain,
             local_audio_muted: self.local_audio_muted,
             check_updates_on_startup: self.check_updates_on_startup,
@@ -264,6 +270,9 @@ impl CamCraftApp {
                         self.selected_adb_serial = devs.first().map(|d| d.serial.clone());
                     }
                     self.adb_devices = devs;
+                }
+                BackendEvent::WifiDevicesUpdated(devs) => {
+                    self.wifi_devices = devs;
                 }
                 BackendEvent::VirtualCamerasUpdated {
                     devices,
@@ -474,7 +483,29 @@ impl CamCraftApp {
                 ui.add_space(8.0);
                 ui.separator();
 
-                // 3. Actualizaciones
+                // 3. Conexión
+                ui.heading(lang.pick("Conexión", "Connection"));
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(
+                        &mut self.auto_reconnect,
+                        lang.pick(
+                            "Reconectar automáticamente si se pierde la conexión",
+                            "Auto-reconnect on connection drop",
+                        ),
+                    )
+                    .changed()
+                {
+                    let _ = self
+                        .cmd_tx
+                        .send(UiCommand::SetAutoReconnect(self.auto_reconnect));
+                    self.mark_dirty();
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+
+                // 4. Actualizaciones
                 ui.heading(lang.pick("Actualizaciones", "Updates"));
                 ui.add_space(4.0);
                 if ui
@@ -949,6 +980,52 @@ impl CamCraftApp {
                     }
                 }
                 ConnectionMode::Wifi => {
+                    let matched_wifi = self
+                        .wifi_devices
+                        .iter()
+                        .find(|d| d.host == self.wifi_host.trim() && d.port == self.port)
+                        .map(|d| format!("{} ({}:{})", d.name, d.host, d.port))
+                        .unwrap_or_else(|| {
+                            if self.wifi_devices.is_empty() {
+                                lang.pick("Buscando en red...", "Scanning network...")
+                                    .to_string()
+                            } else {
+                                tr!(
+                                    lang,
+                                    "{} detectado(s)",
+                                    "{} discovered",
+                                    self.wifi_devices.len()
+                                )
+                            }
+                        });
+
+                    let mut wifi_picked = false;
+                    egui::ComboBox::from_id_salt("wifi_mdns_devices")
+                        .selected_text(matched_wifi)
+                        .show_ui(ui, |ui| {
+                            if self.wifi_devices.is_empty() {
+                                ui.label(lang.pick(
+                                    "Ningún teléfono anunciado por mDNS",
+                                    "No phone advertised via mDNS",
+                                ));
+                            } else {
+                                for dev in &self.wifi_devices {
+                                    let selected =
+                                        dev.host == self.wifi_host.trim() && dev.port == self.port;
+                                    let label = format!("{} ({}:{})", dev.name, dev.host, dev.port);
+                                    if ui.selectable_label(selected, label).clicked() {
+                                        self.wifi_host = dev.host.clone();
+                                        self.port = dev.port;
+                                        self.port_input = dev.port.to_string();
+                                        wifi_picked = true;
+                                    }
+                                }
+                            }
+                        });
+                    if wifi_picked {
+                        self.mark_dirty();
+                    }
+
                     ui.label(lang.pick("IP Android:", "Android IP:"));
                     if ui
                         .add(egui::TextEdit::singleline(&mut self.wifi_host).desired_width(130.0))
@@ -1290,6 +1367,55 @@ impl CamCraftApp {
             {
                 changed = true;
             }
+
+            let wb_options = [
+                ("auto", "Auto"),
+                ("daylight", lang.pick("Luz día", "Daylight")),
+                ("cloudy", lang.pick("Nublado", "Cloudy")),
+                ("incandescent", lang.pick("Tungsteno", "Incandescent")),
+                ("fluorescent", lang.pick("Fluorescente", "Fluorescent")),
+            ];
+            let current_wb_label = wb_options
+                .iter()
+                .find(|(k, _)| *k == self.settings.white_balance.as_str())
+                .map(|(_, l)| *l)
+                .unwrap_or("Auto");
+            egui::ComboBox::from_label(lang.pick("Balance de blancos", "White balance"))
+                .selected_text(current_wb_label)
+                .show_ui(ui, |ui| {
+                    for (val, label) in wb_options {
+                        let selected = self.settings.white_balance == val;
+                        if ui.selectable_label(selected, label).clicked() {
+                            self.settings.white_balance = val.to_string();
+                            changed = true;
+                        }
+                    }
+                });
+
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(
+                        &mut self.settings.video_stabilization,
+                        lang.pick("Estabilización de video", "Video stabilization"),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.settings.black_screen,
+                        lang.pick("Pantalla negra", "Black screen"),
+                    )
+                    .on_hover_text(lang.pick(
+                        "Oscurece por completo la pantalla del teléfono y pausa el visor local sin cortar el video (útil con la cámara trasera).",
+                        "Turns the phone screen completely black and pauses the local viewfinder without interrupting video (useful with the rear camera).",
+                    ))
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
 
             ui.horizontal(|ui| {
                 if ui
