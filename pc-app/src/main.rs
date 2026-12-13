@@ -40,11 +40,16 @@ fn main() -> eframe::Result<()> {
     // Canal acotado de capacidad 2 para frames RGBA hacia la GPU sin acumular latencia
     let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<PreviewFrame>(2);
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1180.0, 740.0])
+        .with_min_inner_size([880.0, 560.0])
+        .with_title(window_title);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+        viewport = viewport.with_icon(icon);
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 740.0])
-            .with_min_inner_size([880.0, 560.0])
-            .with_title(window_title),
+        viewport,
         ..Default::default()
     };
 
