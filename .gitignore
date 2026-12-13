@@ -14,6 +14,20 @@
 *.keystore
 *.jks
 
+# Herramientas locales de versionado/compilación y artefactos generados (no se suben)
+/release/
+/dist/
+/scripts/build-deb.sh
+/scripts/build-rpm.sh
+/scripts/build-apk.sh
+
+# Claves y secretos: nunca deben subirse
+/github
+/github.pub
+id_ed25519*
+id_rsa*
+*.pem
+
 # OS / Editor
 .DS_Store
 *.swp

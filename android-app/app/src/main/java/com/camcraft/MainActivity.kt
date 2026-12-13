@@ -917,6 +917,21 @@ private fun AdvancedSettingsSidebar(
                     Text("Actualizar")
                 }
             }
+
+            HorizontalDivider(color = HudBorderColor)
+
+            // 9. Acerca de
+            Text("Acerca de", style = MaterialTheme.typography.labelLarge, color = Color.LightGray)
+            Text(
+                text = "CamCraft v${appVersionName(LocalContext.current)}",
+                color = Color.White,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "Versión de compilación: ${appVersionCode(LocalContext.current)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = Color.Gray
+            )
         }
     }
 }
@@ -934,6 +949,23 @@ private fun SidebarSwitchRow(
     ) {
         Text(text = title, color = Color.White, modifier = Modifier.weight(1f))
         Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Suppress("DEPRECATION")
+private fun packageInfoOf(context: Context) =
+    runCatching { context.packageManager.getPackageInfo(context.packageName, 0) }.getOrNull()
+
+private fun appVersionName(context: Context): String =
+    packageInfoOf(context)?.versionName ?: "desconocida"
+
+@Suppress("DEPRECATION")
+private fun appVersionCode(context: Context): Long {
+    val info = packageInfoOf(context) ?: return 0L
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        info.longVersionCode
+    } else {
+        info.versionCode.toLong()
     }
 }
 

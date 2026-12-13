@@ -33,7 +33,11 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 740.0])
             .with_min_inner_size([880.0, 560.0])
-            .with_title("CamCraft — Cámara y Micrófono Remoto"),
+            .with_title(concat!(
+                "CamCraft v",
+                env!("CARGO_PKG_VERSION"),
+                " — Cámara y Micrófono Remoto"
+            )),
         ..Default::default()
     };
 
