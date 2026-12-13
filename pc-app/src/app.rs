@@ -9,7 +9,7 @@ use crate::state::{
 };
 use crate::tr;
 use crate::transport::adb::AdbDevice;
-use crate::updater::{self, AvailableUpdate, UpdateInstallKind, CURRENT_VERSION};
+use crate::updater::{self, AvailableUpdate, UpdateInstallKind, CURRENT_VERSION, GITHUB_REPO};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -27,6 +27,7 @@ pub struct CamCraftApp {
     mode: ConnectionMode,
     wifi_host: String,
     port: u16,
+    pairing_pin: String,
     auto_launch_usb: bool,
     connection_state: ConnectionState,
 
@@ -51,6 +52,8 @@ pub struct CamCraftApp {
     local_audio_muted: bool,
     check_updates_on_startup: bool,
     show_event_log: bool,
+    ui_scale: f32,
+    show_settings_modal: bool,
     test_pattern: bool,
 
     update_checking: bool,
@@ -65,6 +68,7 @@ pub struct CamCraftApp {
     dirty_since: Option<Instant>,
 
     telemetry: TelemetrySnapshot,
+    logo_texture: Option<egui::TextureHandle>,
     preview_texture: Option<egui::TextureHandle>,
     preview_dims: Option<(usize, usize)>,
     logs: VecDeque<String>,
@@ -79,6 +83,7 @@ impl CamCraftApp {
         frame_rx: std::sync::mpsc::Receiver<PreviewFrame>,
     ) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        cc.egui_ctx.set_zoom_factor(initial_config.ui_scale);
 
         let lang = initial_config.lang();
         let default_cameras = vec![
@@ -119,6 +124,17 @@ impl CamCraftApp {
             ConnectionMode::UsbAdb
         };
 
+        let logo_texture = eframe::icon_data::from_png_bytes(crate::APP_ICON_PNG)
+            .ok()
+            .map(|icon| {
+                let img = egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width as usize, icon.height as usize],
+                    &icon.rgba,
+                );
+                cc.egui_ctx
+                    .load_texture("camcraft_logo", img, egui::TextureOptions::LINEAR)
+            });
+
         Self {
             cmd_tx,
             evt_rx,
@@ -128,6 +144,7 @@ impl CamCraftApp {
             mode,
             wifi_host: initial_config.wifi_host,
             port: initial_config.port,
+            pairing_pin: initial_config.pairing_pin,
             auto_launch_usb: initial_config.auto_launch_usb,
             connection_state: ConnectionState::Disconnected,
             adb_devices: Vec::new(),
@@ -149,6 +166,8 @@ impl CamCraftApp {
             local_audio_muted: initial_config.local_audio_muted,
             check_updates_on_startup: initial_config.check_updates_on_startup,
             show_event_log: initial_config.show_event_log,
+            ui_scale: initial_config.ui_scale,
+            show_settings_modal: false,
             test_pattern: false,
             update_checking: false,
             available_update: None,
@@ -160,6 +179,7 @@ impl CamCraftApp {
             update_error: None,
             dirty_since: None,
             telemetry: TelemetrySnapshot::default(),
+            logo_texture,
             preview_texture: None,
             preview_dims: None,
             logs,
@@ -173,11 +193,13 @@ impl CamCraftApp {
             use_wifi: self.mode == ConnectionMode::Wifi,
             wifi_host: self.wifi_host.clone(),
             port: self.port,
+            pairing_pin: self.pairing_pin.clone(),
             auto_launch_usb: self.auto_launch_usb,
             local_audio_gain: self.local_audio_gain,
             local_audio_muted: self.local_audio_muted,
             check_updates_on_startup: self.check_updates_on_startup,
             show_event_log: self.show_event_log,
+            ui_scale: self.ui_scale,
         }
     }
 
@@ -381,6 +403,152 @@ impl CamCraftApp {
         let _ = self
             .cmd_tx
             .send(UiCommand::UpdateSettings(self.settings.clone()));
+    }
+
+    fn render_settings_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_settings_modal {
+            return;
+        }
+
+        let lang = self.lang;
+        let mut open = self.show_settings_modal;
+        egui::Window::new(lang.pick("Configuración", "Settings"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                // 1. Idioma
+                ui.heading(lang.pick("Idioma", "Language"));
+                ui.add_space(4.0);
+                let mut chosen_lang = self.lang;
+                ui.horizontal(|ui| {
+                    for l in Lang::ALL {
+                        ui.selectable_value(&mut chosen_lang, l, l.native_name());
+                    }
+                });
+                if chosen_lang != self.lang {
+                    self.set_language(chosen_lang, ctx);
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+
+                // 2. Tamaño de la interfaz
+                ui.heading(lang.pick("Tamaño de la interfaz", "Interface scale"));
+                ui.add_space(4.0);
+                let mut scale_changed = false;
+                ui.horizontal(|ui| {
+                    for (val, label) in [
+                        (0.85f32, "85%"),
+                        (1.0, "100%"),
+                        (1.15, "115%"),
+                        (1.30, "130%"),
+                        (1.50, "150%"),
+                    ] {
+                        let selected = (self.ui_scale - val).abs() < 0.02;
+                        if ui.selectable_label(selected, label).clicked() {
+                            self.ui_scale = val;
+                            scale_changed = true;
+                        }
+                    }
+                });
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.ui_scale, 0.75..=1.75)
+                            .fixed_decimals(2)
+                            .text(lang.pick("Escala", "Scale")),
+                    )
+                    .changed()
+                {
+                    scale_changed = true;
+                }
+                if scale_changed {
+                    ctx.set_zoom_factor(self.ui_scale);
+                    self.mark_dirty();
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+
+                // 3. Actualizaciones
+                ui.heading(lang.pick("Actualizaciones", "Updates"));
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(
+                        &mut self.check_updates_on_startup,
+                        lang.pick(
+                            "Buscar actualizaciones al iniciar",
+                            "Check for updates on startup",
+                        ),
+                    )
+                    .changed()
+                {
+                    self.mark_dirty();
+                }
+
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!self.update_checking && !self.update_installing, |ui| {
+                        if ui
+                            .button(lang.pick("Buscar actualizaciones", "Check for updates"))
+                            .clicked()
+                        {
+                            self.update_checking = true;
+                            self.update_error = None;
+                            self.update_status_text = None;
+                            let _ = self
+                                .cmd_tx
+                                .send(UiCommand::CheckForUpdates { manual: true });
+                        }
+                    });
+                    if self.update_checking {
+                        ui.spinner();
+                    }
+                });
+
+                if let Some(err) = &self.update_error {
+                    ui.colored_label(egui::Color32::from_rgb(255, 110, 110), err);
+                } else if let Some(status) = &self.update_status_text {
+                    ui.small(status);
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+
+                // 4. Acerca de
+                ui.heading(lang.pick("Acerca de", "About"));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if let Some(logo) = &self.logo_texture {
+                        ui.image(egui::load::SizedTexture::new(
+                            logo.id(),
+                            egui::vec2(36.0, 36.0),
+                        ));
+                    }
+                    ui.vertical(|ui| {
+                        ui.strong(format!("CamCraft v{CURRENT_VERSION}"));
+                        ui.small(lang.pick(
+                            "Cámara web y micrófono remoto desde Android para Linux",
+                            "Remote webcam & microphone from Android for Linux",
+                        ));
+                    });
+                });
+                ui.add_space(4.0);
+                let repo_url = format!("https://github.com/{GITHUB_REPO}");
+                if ui
+                    .button(tr!(
+                        lang,
+                        "Abrir repositorio en GitHub ({})",
+                        "Open GitHub repository ({})",
+                        GITHUB_REPO
+                    ))
+                    .clicked()
+                {
+                    updater::open_url_in_browser(&repo_url);
+                }
+            });
+        self.show_settings_modal = open;
     }
 
     fn render_update_modal(&mut self, ctx: &egui::Context) {
@@ -719,9 +887,15 @@ impl CamCraftApp {
             });
     }
 
-    fn render_top_connection_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn render_top_connection_bar(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
         ui.horizontal_wrapped(|ui| {
+            if let Some(logo) = &self.logo_texture {
+                ui.image(egui::load::SizedTexture::new(
+                    logo.id(),
+                    egui::vec2(22.0, 22.0),
+                ));
+            }
             ui.heading("CamCraft");
             ui.separator();
 
@@ -791,6 +965,23 @@ impl CamCraftApp {
                 self.mark_dirty();
             }
 
+            ui.label("PIN:");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.pairing_pin)
+                        .desired_width(62.0)
+                        .char_limit(6)
+                        .hint_text("000000"),
+                )
+                .on_hover_text(lang.pick(
+                    "PIN de 6 dígitos que aparece en la app de CamCraft en tu teléfono",
+                    "6-digit PIN shown in the CamCraft app on your phone",
+                ))
+                .changed()
+            {
+                self.mark_dirty();
+            }
+
             let is_connected_or_busy = matches!(
                 self.connection_state,
                 ConnectionState::Connected(_) | ConnectionState::Connecting(_)
@@ -803,6 +994,7 @@ impl CamCraftApp {
                             let _ = self.cmd_tx.send(UiCommand::ConnectUsb {
                                 serial: self.selected_adb_serial.clone(),
                                 port: self.port,
+                                pin: self.pairing_pin.clone(),
                                 auto_launch_app: self.auto_launch_usb,
                             });
                         }
@@ -810,6 +1002,7 @@ impl CamCraftApp {
                             let _ = self.cmd_tx.send(UiCommand::ConnectWifi {
                                 host: self.wifi_host.clone(),
                                 port: self.port,
+                                pin: self.pairing_pin.clone(),
                             });
                         }
                     }
@@ -839,18 +1032,18 @@ impl CamCraftApp {
 
             ui.separator();
 
-            // Selector de idioma (Español / English)
-            let mut chosen_lang = self.lang;
-            egui::ComboBox::from_label(lang.pick("Idioma", "Language"))
-                .selected_text(self.lang.native_name())
-                .width(92.0)
-                .show_ui(ui, |ui| {
-                    for l in Lang::ALL {
-                        ui.selectable_value(&mut chosen_lang, l, l.native_name());
-                    }
-                });
-            if chosen_lang != self.lang {
-                self.set_language(chosen_lang, ctx);
+            if ui
+                .selectable_label(
+                    self.show_settings_modal,
+                    lang.pick("⚙ Configuración", "⚙ Settings"),
+                )
+                .on_hover_text(lang.pick(
+                    "Idioma, tamaño de interfaz, actualizaciones y Acerca de",
+                    "Language, interface scale, updates, and About",
+                ))
+                .clicked()
+            {
+                self.show_settings_modal = !self.show_settings_modal;
             }
 
             if let Some(upd) = &self.available_update {
@@ -882,7 +1075,7 @@ impl CamCraftApp {
                     egui::Color32::YELLOW,
                 ),
                 ConnectionState::Connected(t) => (
-                    tr!(lang, "Conectado: {}", "Connected: {}", t),
+                    tr!(lang, "Conectado: {} [AES-256]", "Connected: {} [AES-256]", t),
                     egui::Color32::LIGHT_GREEN,
                 ),
                 ConnectionState::Error(e) => (
@@ -1254,48 +1447,6 @@ impl CamCraftApp {
                     ));
                     ui.end_row();
                 });
-
-            ui.separator();
-            ui.heading(lang.pick("Actualizaciones", "Updates"));
-            ui.small(format!("CamCraft v{CURRENT_VERSION}"));
-
-            if ui
-                .checkbox(
-                    &mut self.check_updates_on_startup,
-                    lang.pick(
-                        "Buscar actualizaciones al iniciar",
-                        "Check for updates on startup",
-                    ),
-                )
-                .changed()
-            {
-                self.mark_dirty();
-            }
-
-            ui.horizontal(|ui| {
-                ui.add_enabled_ui(!self.update_checking && !self.update_installing, |ui| {
-                    if ui
-                        .button(lang.pick("Buscar actualizaciones", "Check for updates"))
-                        .clicked()
-                    {
-                        self.update_checking = true;
-                        self.update_error = None;
-                        self.update_status_text = None;
-                        let _ = self
-                            .cmd_tx
-                            .send(UiCommand::CheckForUpdates { manual: true });
-                    }
-                });
-                if self.update_checking {
-                    ui.spinner();
-                }
-            });
-
-            if let Some(err) = &self.update_error {
-                ui.colored_label(egui::Color32::from_rgb(255, 110, 110), err);
-            } else if let Some(status) = &self.update_status_text {
-                ui.small(status);
-            }
         });
     }
 
@@ -1335,13 +1486,14 @@ impl eframe::App for CamCraftApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
         self.flush_config_if_due(false);
+        self.render_settings_modal(ctx);
         self.render_vcam_setup_modal(ctx);
         self.render_update_modal(ctx);
 
         let lang = self.lang;
 
         egui::TopBottomPanel::top("camcraft_top_bar").show(ctx, |ui| {
-            self.render_top_connection_bar(ui, ctx);
+            self.render_top_connection_bar(ui);
         });
 
         if self.show_event_log {

@@ -177,6 +177,8 @@ private fun CamCraftFullScreenHud(
     val cameras by CamCraftSession.availableCameras.collectAsState()
     val settings by CamCraftSession.settings.collectAsState()
     val lang by CamCraftSession.language.collectAsState()
+    val pairingPin by CamCraftSession.pairingPin.collectAsState()
+    val usbOnlyMode by CamCraftSession.usbOnlyMode.collectAsState()
 
     var sidebarOpen by remember { mutableStateOf(false) }
     var localIp by remember { mutableStateOf(findLocalIpv4Address(lang)) }
@@ -327,10 +329,15 @@ private fun CamCraftFullScreenHud(
                                 .size(9.dp)
                                 .background(dotColor, CircleShape)
                         )
+                        val netLabel = if (usbOnlyMode) {
+                            lang.pick("Solo USB", "USB only")
+                        } else {
+                            "$localIp:${CamCraftProtocol.DEFAULT_PORT}"
+                        }
                         val label = when {
-                            !isRunning -> "${lang.pick("Detenido", "Stopped")} • $localIp:${CamCraftProtocol.DEFAULT_PORT}"
-                            connectedPeer != null -> "PC ($connectedPeer)"
-                            else -> "$localIp:${CamCraftProtocol.DEFAULT_PORT}"
+                            !isRunning -> "${lang.pick("Detenido", "Stopped")} • PIN $pairingPin"
+                            connectedPeer != null -> "AES-256 • PC ($connectedPeer)"
+                            else -> "$netLabel • PIN $pairingPin"
                         }
                         Text(
                             text = label,
@@ -365,11 +372,7 @@ private fun CamCraftFullScreenHud(
                     )
 
                     HudFrameButton(
-                        text = if (sidebarOpen) {
-                            lang.pick("Cerrar ✕", "Close ✕")
-                        } else {
-                            lang.pick("Ajustes ☰", "Settings ☰")
-                        },
+                        text = if (sidebarOpen) "✕" else "☰",
                         active = sidebarOpen,
                         onClick = { sidebarOpen = !sidebarOpen }
                     )
@@ -541,10 +544,14 @@ private fun CamCraftFullScreenHud(
                 cameras = cameras,
                 settings = settings,
                 localIp = localIp,
+                pairingPin = pairingPin,
+                usbOnlyMode = usbOnlyMode,
                 onChangeLanguage = { newLang ->
                     CamCraftSession.setLanguage(context, newLang)
                     localIp = findLocalIpv4Address(newLang)
                 },
+                onRegeneratePin = { CamCraftSession.regeneratePin(context) },
+                onToggleUsbOnly = { CamCraftSession.setUsbOnlyMode(context, it) },
                 onRefreshIp = { localIp = findLocalIpv4Address(lang) },
                 onClose = { sidebarOpen = false },
                 onUpdate = { updated ->
@@ -740,7 +747,11 @@ private fun AdvancedSettingsSidebar(
     cameras: List<CameraDescriptor>,
     settings: StreamSettings,
     localIp: String,
+    pairingPin: String,
+    usbOnlyMode: Boolean,
     onChangeLanguage: (AppLang) -> Unit,
+    onRegeneratePin: () -> Unit,
+    onToggleUsbOnly: (Boolean) -> Unit,
     onRefreshIp: () -> Unit,
     onClose: () -> Unit,
     onUpdate: (StreamSettings) -> Unit
@@ -967,7 +978,42 @@ private fun AdvancedSettingsSidebar(
 
             HorizontalDivider(color = HudBorderColor)
 
-            // 8. Información de red
+            // 8. Seguridad y Red
+            Text(
+                text = lang.pick("Seguridad (ECDH + AES-256-GCM)", "Security (ECDH + AES-256-GCM)"),
+                style = MaterialTheme.typography.labelLarge,
+                color = Color(0xFF69F0AE)
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        text = lang.pick("PIN de conexión:", "Connection PIN:"),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.Gray
+                    )
+                    Text(
+                        text = pairingPin,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                }
+                OutlinedButton(onClick = onRegeneratePin) {
+                    Text(lang.pick("Nuevo PIN", "New PIN"))
+                }
+            }
+
+            SidebarSwitchRow(
+                title = lang.pick("Solo USB (bloquear Wi-Fi)", "USB only (block Wi-Fi)"),
+                checked = usbOnlyMode,
+                onCheckedChange = onToggleUsbOnly
+            )
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -980,13 +1026,19 @@ private fun AdvancedSettingsSidebar(
                         color = Color.Gray
                     )
                     Text(
-                        text = "$localIp:${CamCraftProtocol.DEFAULT_PORT}",
+                        text = if (usbOnlyMode) {
+                            lang.pick("Deshabilitado (Solo USB)", "Disabled (USB only)")
+                        } else {
+                            "$localIp:${CamCraftProtocol.DEFAULT_PORT}"
+                        },
                         fontFamily = FontFamily.Monospace,
-                        color = Color.White
+                        color = if (usbOnlyMode) Color.Gray else Color.White
                     )
                 }
-                TextButton(onClick = onRefreshIp) {
-                    Text(lang.pick("Actualizar", "Refresh"))
+                if (!usbOnlyMode) {
+                    TextButton(onClick = onRefreshIp) {
+                        Text(lang.pick("Actualizar", "Refresh"))
+                    }
                 }
             }
 

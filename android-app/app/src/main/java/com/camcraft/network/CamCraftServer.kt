@@ -7,6 +7,7 @@ import android.os.BatteryManager
 import android.os.Build
 import com.camcraft.capture.AudioStreamer
 import com.camcraft.capture.CameraController
+import com.camcraft.protocol.CamCraftCrypto
 import com.camcraft.protocol.CamCraftProtocol
 import com.camcraft.protocol.ControlJsonBuilder
 import com.camcraft.protocol.StreamSettings
@@ -14,6 +15,7 @@ import org.json.JSONObject
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.OutputStream
+import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.Executors
@@ -23,6 +25,8 @@ class CamCraftServer(
     private val context: Context,
     private val cameraController: CameraController,
     private val port: Int = CamCraftProtocol.DEFAULT_PORT,
+    private val usbOnly: Boolean = false,
+    private val pinProvider: () -> String,
     private val onClientStateChanged: (connectedAddress: String?) -> Unit,
     private val onSettingsReceivedFromPc: (settings: StreamSettings, isInitialHandshake: Boolean) -> StreamSettings
 ) {
@@ -31,6 +35,7 @@ class CamCraftServer(
     private var serverSocket: ServerSocket? = null
     private var activeClient: Socket? = null
     private var activeOutput: OutputStream? = null
+    private var activeTxCipher: CamCraftCrypto.CipherChannel? = null
     private val writeLock = Any()
     private val controlTxExecutor = Executors.newSingleThreadExecutor()
     private val pendingSettingsToSync = AtomicReference<StreamSettings?>(null)
@@ -49,7 +54,12 @@ class CamCraftServer(
     fun start(): Boolean {
         if (serverRunning) return true
         val srv = try {
-            ServerSocket(port).apply { reuseAddress = true }
+            val bindAddr = if (usbOnly) {
+                InetAddress.getByName("127.0.0.1")
+            } else {
+                InetAddress.getByName("0.0.0.0")
+            }
+            ServerSocket(port, 4, bindAddr).apply { reuseAddress = true }
         } catch (_: Exception) {
             return false
         }
@@ -121,14 +131,75 @@ class CamCraftServer(
     private fun handleClient(socket: Socket) {
         activeClient = socket
         val out = BufferedOutputStream(socket.getOutputStream(), 64 * 1024)
+        val input = DataInputStream(socket.getInputStream())
+
+        // 0. Handshake criptográfico obligatorio (ECDH P-256 + PIN de 6 dígitos -> AES-256-GCM)
+        val hsResult = try {
+            socket.soTimeout = 5000
+            val handshake = CamCraftCrypto.ServerHandshake()
+            CamCraftProtocol.writePacket(
+                out,
+                CamCraftProtocol.Packet(
+                    type = CamCraftProtocol.TYPE_AUTH_SERVER_HELLO,
+                    flags = 0,
+                    timestampUs = System.nanoTime() / 1_000L,
+                    payload = handshake.serverHelloPayload
+                )
+            )
+
+            val clientPkt = CamCraftProtocol.readPacket(input)
+            if (clientPkt.type != CamCraftProtocol.TYPE_AUTH_CLIENT_HELLO) {
+                null
+            } else {
+                handshake.verifyClientHello(clientPkt.payload, pinProvider())
+            }
+        } catch (_: Exception) {
+            null
+        }
+
+        if (hsResult == null) {
+            try {
+                CamCraftProtocol.writePacket(
+                    out,
+                    CamCraftProtocol.Packet(
+                        type = CamCraftProtocol.TYPE_AUTH_RESULT,
+                        flags = 0,
+                        timestampUs = System.nanoTime() / 1_000L,
+                        payload = byteArrayOf(0)
+                    )
+                )
+            } catch (_: Exception) {
+            }
+            closeActiveClient()
+            return
+        }
+
+        try {
+            socket.soTimeout = 0
+            CamCraftProtocol.writePacket(
+                out,
+                CamCraftProtocol.Packet(
+                    type = CamCraftProtocol.TYPE_AUTH_RESULT,
+                    flags = 0,
+                    timestampUs = System.nanoTime() / 1_000L,
+                    payload = hsResult.authResultPayload
+                )
+            )
+        } catch (_: Exception) {
+            closeActiveClient()
+            return
+        }
+
         synchronized(writeLock) {
             activeOutput = out
+            activeTxCipher = hsResult.txCipherS2C
         }
+        val rxCipher = hsResult.rxCipherC2S
 
         val remoteLabel = socket.inetAddress?.hostAddress ?: "PC"
         onClientStateChanged(remoteLabel)
 
-        // 1. Enviar capabilities del dispositivo Android (device_hello)
+        // 1. Enviar capabilities del dispositivo Android (cifrado con AES-256-GCM)
         val modelName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
         val helloBytes = ControlJsonBuilder.buildDeviceHello(
             modelName,
@@ -160,12 +231,11 @@ class CamCraftServer(
             }
         }, "CamCraftTelemetry").also { it.start() }
 
-        // 4. Bucle de lectura de comandos desde la PC
+        // 4. Bucle de lectura de comandos cifrados desde la PC
         var isFirstSettingsPacket = true
         try {
-            val input = DataInputStream(socket.getInputStream())
             while (serverRunning && !socket.isClosed) {
-                val pkt = CamCraftProtocol.readPacket(input)
+                val pkt = CamCraftProtocol.readEncryptedPacket(input, rxCipher)
                 when (pkt.type) {
                     CamCraftProtocol.TYPE_PING -> {
                         sendPacketSafe(
@@ -248,10 +318,12 @@ class CamCraftServer(
     private fun sendPacketSafe(packet: CamCraftProtocol.Packet) {
         synchronized(writeLock) {
             val out = activeOutput ?: return
+            val cipher = activeTxCipher ?: return
             try {
-                CamCraftProtocol.writePacket(out, packet)
+                CamCraftProtocol.writeEncryptedPacket(out, packet, cipher)
             } catch (_: Exception) {
                 activeOutput = null
+                activeTxCipher = null
             }
         }
     }
@@ -259,6 +331,7 @@ class CamCraftServer(
     private fun closeActiveClient() {
         synchronized(writeLock) {
             activeOutput = null
+            activeTxCipher = null
         }
         try {
             activeClient?.close()

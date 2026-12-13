@@ -1,6 +1,7 @@
 pub mod adb;
 
 use crate::config::AppConfig;
+use crate::crypto::{CipherChannel, ClientHandshakeState};
 use crate::i18n::Lang;
 use crate::media::{process_pcm_s16le, NativeH264Decoder, RawYuv420Frame};
 use crate::outputs::vcam_linux::{
@@ -27,6 +28,17 @@ fn now_micros() -> u64 {
         .as_micros() as u64
 }
 
+struct EncryptedWriter {
+    writer: tokio::net::tcp::OwnedWriteHalf,
+    cipher: CipherChannel,
+}
+
+impl EncryptedWriter {
+    async fn send(&mut self, pkt: &Packet) -> anyhow::Result<()> {
+        pkt.write_encrypted(&mut self.writer, &mut self.cipher).await
+    }
+}
+
 pub async fn run_backend_loop(
     initial_config: AppConfig,
     mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
@@ -46,7 +58,7 @@ pub async fn run_backend_loop(
     let distro_info = detect_linux_distro();
     let (vcam_done_tx, mut vcam_done_rx) = mpsc::unbounded_channel::<Result<String, String>>();
 
-    let mut tcp_writer: Option<tokio::net::tcp::OwnedWriteHalf> = None;
+    let mut tcp_writer: Option<EncryptedWriter> = None;
     let (net_pkt_tx, mut net_pkt_rx) = mpsc::channel::<Result<Packet, String>>(256);
     let mut reader_abort: Option<tokio::task::AbortHandle> = None;
 
@@ -219,7 +231,7 @@ pub async fn run_backend_loop(
                         local_audio_gain = gain;
                         local_audio_muted = muted;
                     }
-                    UiCommand::ConnectUsb { serial, port, auto_launch_app } => {
+                    UiCommand::ConnectUsb { serial, port, pin, auto_launch_app } => {
                         disconnect_current(&mut tcp_writer, &mut reader_abort, &mut decoder);
 
                         let resolved_serial = match resolve_usb_target(serial, lang, &evt_tx).await {
@@ -267,6 +279,7 @@ pub async fn run_backend_loop(
                                 connect_tcp(
                                     &addr,
                                     &label,
+                                    &pin,
                                     max_attempts,
                                     lang,
                                     &current_settings,
@@ -291,7 +304,7 @@ pub async fn run_backend_loop(
                         }
                         egui_ctx.request_repaint();
                     }
-                    UiCommand::ConnectWifi { host, port } => {
+                    UiCommand::ConnectWifi { host, port, pin } => {
                         disconnect_current(&mut tcp_writer, &mut reader_abort, &mut decoder);
                         let addr = format!("{}:{port}", host.trim());
                         let label = format!("Wi-Fi ({addr})");
@@ -301,6 +314,7 @@ pub async fn run_backend_loop(
                         connect_tcp(
                             &addr,
                             &label,
+                            &pin,
                             1,
                             lang,
                             &current_settings,
@@ -334,21 +348,21 @@ pub async fn run_backend_loop(
                         if let Some(writer) = tcp_writer.as_mut() {
                             let msg = ControlMessage::ApplySettings { settings: new_settings };
                             if let Ok(pkt) = Packet::control(&msg, now_micros()) {
-                                let _ = pkt.write_to(writer).await;
+                                let _ = writer.send(&pkt).await;
                             }
                         }
                     }
                     UiCommand::TriggerAutofocus => {
                         if let Some(writer) = tcp_writer.as_mut() {
                             if let Ok(pkt) = Packet::control(&ControlMessage::TriggerAutofocus, now_micros()) {
-                                let _ = pkt.write_to(writer).await;
+                                let _ = writer.send(&pkt).await;
                             }
                         }
                     }
                     UiCommand::RequestKeyframe => {
                         if let Some(writer) = tcp_writer.as_mut() {
                             if let Ok(pkt) = Packet::control(&ControlMessage::RequestKeyframe, now_micros()) {
-                                let _ = pkt.write_to(writer).await;
+                                let _ = writer.send(&pkt).await;
                             }
                         }
                     }
@@ -486,7 +500,7 @@ pub async fn run_backend_loop(
                                                 last_keyframe_req = Some(Instant::now());
                                                 if let Some(writer) = tcp_writer.as_mut() {
                                                     if let Ok(req) = Packet::control(&ControlMessage::RequestKeyframe, now_micros()) {
-                                                        let _ = req.write_to(writer).await;
+                                                        let _ = writer.send(&req).await;
                                                     }
                                                 }
                                             }
@@ -564,7 +578,7 @@ pub async fn run_backend_loop(
                             PacketType::Ping => {
                                 if let Some(writer) = tcp_writer.as_mut() {
                                     let pong = Packet::pong(pkt.header.timestamp_us);
-                                    let _ = pong.write_to(writer).await;
+                                    let _ = writer.send(&pong).await;
                                 }
                             }
                             PacketType::Pong => {
@@ -576,6 +590,9 @@ pub async fn run_backend_loop(
                                     }
                                 }
                             }
+                            PacketType::AuthServerHello
+                            | PacketType::AuthClientHello
+                            | PacketType::AuthResult => {}
                         }
                     }
                     Err(err_msg) => {
@@ -616,7 +633,7 @@ pub async fn run_backend_loop(
                 if let Some(writer) = tcp_writer.as_mut() {
                     let ts = now_micros();
                     last_ping_sent = Some((ts, Instant::now()));
-                    let _ = Packet::ping(ts).write_to(writer).await;
+                    let _ = writer.send(&Packet::ping(ts)).await;
                     let _ = evt_tx.send(BackendEvent::TelemetryUpdated(telemetry.clone()));
                     egui_ctx.request_repaint();
                 }
@@ -795,7 +812,7 @@ async fn refresh_system_devices(
 }
 
 fn disconnect_current(
-    tcp_writer: &mut Option<tokio::net::tcp::OwnedWriteHalf>,
+    tcp_writer: &mut Option<EncryptedWriter>,
     reader_abort: &mut Option<tokio::task::AbortHandle>,
     decoder: &mut Option<NativeH264Decoder>,
 ) {
@@ -810,10 +827,11 @@ fn disconnect_current(
 async fn connect_tcp(
     addr: &str,
     label: &str,
+    pin: &str,
     max_attempts: usize,
     lang: Lang,
     settings: &StreamSettings,
-    tcp_writer: &mut Option<tokio::net::tcp::OwnedWriteHalf>,
+    tcp_writer: &mut Option<EncryptedWriter>,
     reader_abort: &mut Option<tokio::task::AbortHandle>,
     decoder: &mut Option<NativeH264Decoder>,
     telemetry: &mut TelemetrySnapshot,
@@ -829,67 +847,22 @@ async fn connect_tcp(
                 let _ = stream.set_nodelay(true);
                 let (mut read_half, mut write_half) = stream.into_split();
 
-                let init_msg = ControlMessage::ApplySettings {
-                    settings: settings.clone(),
-                };
-                if let Ok(pkt) = Packet::control(&init_msg, now_micros()) {
-                    if let Err(e) = pkt.write_to(&mut write_half).await {
-                        last_err = tr!(
-                            lang,
-                            "Error enviando handshake inicial: {}",
-                            "Failed sending initial handshake: {}",
-                            e
-                        );
-                        if attempt < attempts {
-                            tokio::time::sleep(Duration::from_millis(350)).await;
-                            continue;
-                        }
-                        break;
-                    }
-                }
-
-                match tokio::time::timeout(
-                    Duration::from_millis(2000),
+                // 1. Recibir AuthServerHello (ECDH P-256 + server_nonce)
+                let server_hello = match tokio::time::timeout(
+                    Duration::from_millis(2500),
                     Packet::read_from(&mut read_half),
                 )
                 .await
                 {
-                    Ok(Ok(first_pkt)) => {
-                        *telemetry = TelemetrySnapshot::default();
-                        *decoder = NativeH264Decoder::new().ok();
-                        *tcp_writer = Some(write_half);
-
-                        let tx_clone = net_pkt_tx.clone();
-                        let join = tokio::spawn(async move {
-                            if tx_clone.send(Ok(first_pkt)).await.is_err() {
-                                return;
-                            }
-                            loop {
-                                match Packet::read_from(&mut read_half).await {
-                                    Ok(pkt) => {
-                                        if tx_clone.send(Ok(pkt)).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let _ = tx_clone.send(Err(e.to_string())).await;
-                                        break;
-                                    }
-                                }
-                            }
-                        });
-                        *reader_abort = Some(join.abort_handle());
-
-                        let _ = evt_tx.send(BackendEvent::ConnectionChanged(
-                            ConnectionState::Connected(label.to_string()),
-                        ));
-                        let _ = evt_tx.send(BackendEvent::Log(tr!(
-                            lang,
-                            "Conectado exitosamente a {}",
-                            "Connected successfully to {}",
-                            label
-                        )));
-                        return;
+                    Ok(Ok(pkt)) if pkt.header.packet_type == PacketType::AuthServerHello => pkt,
+                    Ok(Ok(_)) => {
+                        last_err = lang
+                            .pick(
+                                "El teléfono usa una versión antigua del protocolo sin cifrado. Actualiza el APK.",
+                                "The phone uses an older unencrypted protocol. Please update the Android APK.",
+                            )
+                            .to_string();
+                        break;
                     }
                     Ok(Err(e)) => {
                         last_err = tr!(
@@ -898,6 +871,11 @@ async fn connect_tcp(
                             "Phone server is not responding yet ({})",
                             e
                         );
+                        if attempt < attempts {
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            continue;
+                        }
+                        break;
                     }
                     Err(_) => {
                         last_err = lang
@@ -906,8 +884,109 @@ async fn connect_tcp(
                                 "Timed out waiting for phone handshake",
                             )
                             .to_string();
+                        if attempt < attempts {
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            continue;
+                        }
+                        break;
                     }
+                };
+
+                // 2. Calcular secreto compartido ECDH + prueba HMAC con el PIN y enviar AuthClientHello
+                let hs = match ClientHandshakeState::from_server_hello(&server_hello.payload, pin) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        last_err = format!("{e}");
+                        break;
+                    }
+                };
+                let client_hello =
+                    Packet::auth_client_hello(hs.client_hello_payload.clone(), now_micros());
+                if let Err(e) = client_hello.write_to(&mut write_half).await {
+                    last_err = tr!(
+                        lang,
+                        "Error enviando autenticación: {}",
+                        "Failed sending authentication: {}",
+                        e
+                    );
+                    break;
                 }
+
+                // 3. Verificar AuthResult del teléfono
+                let auth_result = match tokio::time::timeout(
+                    Duration::from_millis(2500),
+                    Packet::read_from(&mut read_half),
+                )
+                .await
+                {
+                    Ok(Ok(pkt)) if pkt.header.packet_type == PacketType::AuthResult => pkt,
+                    _ => {
+                        last_err = lang
+                            .pick(
+                                "PIN incorrecto o el teléfono cerró la conexión.",
+                                "Incorrect PIN or the phone closed the connection.",
+                            )
+                            .to_string();
+                        break;
+                    }
+                };
+
+                let (mut tx_cipher, mut rx_cipher) = match hs.finish(&auth_result.payload) {
+                    Ok(ch) => ch,
+                    Err(_) => {
+                        last_err = lang
+                            .pick(
+                                "PIN incorrecto. Verifica el código de 6 dígitos en la app del teléfono.",
+                                "Incorrect PIN. Check the 6-digit code in the phone app.",
+                            )
+                            .to_string();
+                        break;
+                    }
+                };
+
+                // 4. Sesión cifrada AES-256-GCM establecida: enviar configuración inicial cifrada
+                let init_msg = ControlMessage::ApplySettings {
+                    settings: settings.clone(),
+                };
+                if let Ok(pkt) = Packet::control(&init_msg, now_micros()) {
+                    let _ = pkt.write_encrypted(&mut write_half, &mut tx_cipher).await;
+                }
+
+                *telemetry = TelemetrySnapshot::default();
+                *decoder = NativeH264Decoder::new().ok();
+                *tcp_writer = Some(EncryptedWriter {
+                    writer: write_half,
+                    cipher: tx_cipher,
+                });
+
+                let tx_clone = net_pkt_tx.clone();
+                let join = tokio::spawn(async move {
+                    loop {
+                        match Packet::read_encrypted(&mut read_half, &mut rx_cipher).await {
+                            Ok(pkt) => {
+                                if tx_clone.send(Ok(pkt)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx_clone.send(Err(e.to_string())).await;
+                                break;
+                            }
+                        }
+                    }
+                });
+                *reader_abort = Some(join.abort_handle());
+
+                let _ = evt_tx.send(BackendEvent::ConnectionChanged(
+                    ConnectionState::Connected(label.to_string()),
+                ));
+                let _ = evt_tx.send(BackendEvent::Log(tr!(
+                    lang,
+                    "Conectado con cifrado AES-256-GCM a {}",
+                    "Connected with AES-256-GCM encryption to {}",
+                    label
+                )));
+                return;
             }
             Ok(Err(e)) => {
                 last_err = tr!(

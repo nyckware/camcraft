@@ -11,14 +11,15 @@ Convierte tu teléfono Android en una **cámara web y micrófono virtual de baja
     - Crea automáticamente el micrófono virtual **`CamCraft Mic`** en PipeWire/PulseAudio sin requerir permisos de administrador.
     - Detecta la distribución Linux (**Fedora**, **Debian/Ubuntu**, **Arch**, **openSUSE**) y ofrece instalar/activar **`CamCraft Camera` (`v4l2loopback`)** temporalmente o de forma permanente al arranque mediante Polkit (`pkexec`).
   - **Auto-inicio por USB (`ADB`):** Despierta el teléfono, abre la aplicación y arranca el servidor de streaming automáticamente desde la PC al pulsar **Conectar**.
-  - **Configuración persistente:** Guarda automáticamente tus ajustes de cámara, conexión, audio, idioma y preferencias de interfaz en `~/.config/camcraft/settings.json`.
-  - **Idioma Español / English:** Selector en vivo en la barra superior (detecta el idioma del sistema por defecto).
-  - **Actualizaciones automáticas (GitHub Releases):** Comprueba nuevas versiones en segundo plano o de forma manual, mostrando notas de cambios y permitiendo descargar e instalar `.rpm`, `.deb` o el binario Linux directamente desde la app.
+  - **Seguridad extremo a extremo:** Handshake **ECDH P-256** autenticado por **PIN de 6 dígitos** y cifrado **AES-256-GCM** en todo el tráfico de video, audio y control.
+  - **Configuración persistente:** Guarda automáticamente tus ajustes de cámara, conexión, PIN, audio, idioma, escala de interfaz y preferencias en `~/.config/camcraft/settings.json`.
+  - **Ventana de Configuración (`⚙`):** Selector de idioma **Español / English**, ajuste de **tamaño de interfaz** (85%–175%), comprobación de **actualizaciones automáticas (GitHub Releases)** y sección **Acerca de** con enlace al repositorio.
   - **Registro de eventos opcional:** Panel inferior de logs oculto por defecto y activable desde la barra superior.
 - **Android version (`Kotlin` + `Jetpack Compose` + `Camera2` + `MediaCodec`):**
   - Codificación H.264 Baseline de baja latencia por hardware + captura de audio PCM a 48 kHz.
   - Visor de cámara a **pantalla completa** que rota automáticamente con la orientación física del teléfono.
   - **HUD flotante translúcido** en los marcos (estado/IP, iniciar/detener, visor ON/OFF, micrófono, modo AF, zoom rápido, linterna, enfoque al tacto y cambio de lente) + **sidebar deslizable** para ajustes avanzados (resolución, FPS, bitrate, zoom fino, exposición EV, rotación y espejo).
+  - **Seguridad y modo "Solo USB":** Genera un **PIN de 6 dígitos** (regenerable en cualquier momento) para cifrar la sesión con **AES-256-GCM** y permite activar el modo **"Solo USB"** (`127.0.0.1`) para bloquear conexiones por Wi-Fi.
   - **Configuración persistente e idioma Español / English:** Guarda preferencias localmente en `SharedPreferences` y permite cambiar de idioma desde el sidebar.
   - **Sincronización bidireccional en tiempo real (`Teléfono <-> PC`):** Cualquier ajuste modificado en el teléfono actualiza al instante los controles de la PC y viceversa.
   - Servicio en primer plano (`ForegroundService`) para seguir transmitiendo incluso con la pantalla apagada o bloqueada.
@@ -44,6 +45,6 @@ cargo build --release
 
 ```bash
 cd android-app
-./gradlew assembleDebug
-# APK generado en: app/build/outputs/apk/debug/app-debug.apk
+./gradlew assembleRelease
+# APK generado en: app/build/outputs/apk/release/app-release.apk
 ```

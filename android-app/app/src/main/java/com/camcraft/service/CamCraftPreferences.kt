@@ -2,6 +2,7 @@ package com.camcraft.service
 
 import android.content.Context
 import com.camcraft.i18n.AppLang
+import com.camcraft.protocol.CamCraftCrypto
 import com.camcraft.protocol.StreamSettings
 
 /**
@@ -12,6 +13,8 @@ object CamCraftPreferences {
 
     private const val KEY_LANGUAGE = "language"
     private const val KEY_PREVIEW_ENABLED = "preview_enabled"
+    private const val KEY_PAIRING_PIN = "pairing_pin"
+    private const val KEY_USB_ONLY_MODE = "usb_only_mode"
     private const val KEY_CAMERA_ID = "camera_id"
     private const val KEY_WIDTH = "width"
     private const val KEY_HEIGHT = "height"
@@ -43,6 +46,28 @@ object CamCraftPreferences {
 
     fun savePreviewEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_PREVIEW_ENABLED, enabled).apply()
+    }
+
+    fun loadOrCreatePin(context: Context): String {
+        val existing = prefs(context).getString(KEY_PAIRING_PIN, null)?.trim()
+        if (!existing.isNullOrEmpty() && existing.length == 6 && existing.all { it.isDigit() }) {
+            return existing
+        }
+        val fresh = CamCraftCrypto.generateRandomPin()
+        savePin(context, fresh)
+        return fresh
+    }
+
+    fun savePin(context: Context, pin: String) {
+        prefs(context).edit().putString(KEY_PAIRING_PIN, pin).apply()
+    }
+
+    fun loadUsbOnlyMode(context: Context): Boolean {
+        return prefs(context).getBoolean(KEY_USB_ONLY_MODE, false)
+    }
+
+    fun saveUsbOnlyMode(context: Context, usbOnly: Boolean) {
+        prefs(context).edit().putBoolean(KEY_USB_ONLY_MODE, usbOnly).apply()
     }
 
     fun loadSettings(context: Context): StreamSettings {

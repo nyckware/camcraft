@@ -11,13 +11,31 @@ android {
         applicationId = "com.camcraft"
         minSdk = 26
         targetSdk = 34
-        versionCode = 102
-        versionName = "0.1.2"
+        versionCode = 103
+        versionName = "0.1.3"
+    }
+
+    signingConfigs {
+        create("release") {
+            val ksFile = System.getenv("CAMCRAFT_KEYSTORE_FILE")
+            if (!ksFile.isNullOrBlank() && file(ksFile).exists()) {
+                storeFile = file(ksFile)
+                storePassword = System.getenv("CAMCRAFT_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("CAMCRAFT_KEY_ALIAS") ?: "camcraft"
+                keyPassword = System.getenv("CAMCRAFT_KEY_PASSWORD") ?: storePassword
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            val ksFile = System.getenv("CAMCRAFT_KEYSTORE_FILE")
+            signingConfig = if (!ksFile.isNullOrBlank() && file(ksFile).exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

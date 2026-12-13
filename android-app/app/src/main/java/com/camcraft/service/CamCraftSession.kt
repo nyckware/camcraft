@@ -5,6 +5,7 @@ import android.graphics.SurfaceTexture
 import com.camcraft.capture.CameraController
 import com.camcraft.i18n.AppLang
 import com.camcraft.network.CamCraftServer
+import com.camcraft.protocol.CamCraftCrypto
 import com.camcraft.protocol.CameraDescriptor
 import com.camcraft.protocol.StreamSettings
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -43,6 +44,14 @@ object CamCraftSession {
     private val _language = MutableStateFlow(AppLang.detectSystem())
     val language = _language.asStateFlow()
 
+    private val _pairingPin = MutableStateFlow("000000")
+    val pairingPin = _pairingPin.asStateFlow()
+
+    private val _usbOnlyMode = MutableStateFlow(false)
+    val usbOnlyMode = _usbOnlyMode.asStateFlow()
+
+    private var peerChangedCallback: ((String?) -> Unit)? = null
+
     @Synchronized
     fun ensureInitialized(context: Context): CameraController {
         val ctx = context.applicationContext
@@ -51,6 +60,8 @@ object CamCraftSession {
             _language.value = CamCraftPreferences.loadLanguage(ctx)
             _previewEnabled.value = CamCraftPreferences.loadPreviewEnabled(ctx)
             _settings.value = CamCraftPreferences.loadSettings(ctx)
+            _pairingPin.value = CamCraftPreferences.loadOrCreatePin(ctx)
+            _usbOnlyMode.value = CamCraftPreferences.loadUsbOnlyMode(ctx)
             prefsLoaded = true
         }
         var ctrl = cameraController
@@ -70,6 +81,27 @@ object CamCraftSession {
         CamCraftPreferences.saveLanguage(context, lang)
     }
 
+    fun regeneratePin(context: Context) {
+        ensureInitialized(context)
+        val fresh = CamCraftCrypto.generateRandomPin()
+        _pairingPin.value = fresh
+        CamCraftPreferences.savePin(context, fresh)
+    }
+
+    @Synchronized
+    fun setUsbOnlyMode(context: Context, usbOnly: Boolean) {
+        ensureInitialized(context)
+        if (_usbOnlyMode.value == usbOnly) return
+        _usbOnlyMode.value = usbOnly
+        CamCraftPreferences.saveUsbOnlyMode(context, usbOnly)
+        // Si el servidor está encendido, reiniciar el ServerSocket en la nueva interfaz (127.0.0.1 vs 0.0.0.0)
+        if (_isServerRunning.value) {
+            val cb = peerChangedCallback ?: {}
+            stopServer()
+            startServer(context, cb)
+        }
+    }
+
     fun refreshCameras() {
         val list = cameraController?.enumerateCameras().orEmpty()
         if (list.isNotEmpty()) {
@@ -83,11 +115,14 @@ object CamCraftSession {
         onPeerChanged: (String?) -> Unit
     ): Boolean {
         val ctrl = ensureInitialized(context)
+        peerChangedCallback = onPeerChanged
         if (_isServerRunning.value && server != null) return true
 
         val srv = CamCraftServer(
             context = context.applicationContext,
             cameraController = ctrl,
+            usbOnly = _usbOnlyMode.value,
+            pinProvider = { _pairingPin.value },
             onClientStateChanged = { peer ->
                 _connectedPeer.value = peer
                 onPeerChanged(peer)

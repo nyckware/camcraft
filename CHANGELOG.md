@@ -4,6 +4,18 @@ Todos los cambios notables de CamCraft se documentan en este archivo.
 
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el versionado sigue [SemVer](https://semver.org/lang/es/).
 
+## [0.1.3] - 2026-12-13
+
+### Añadido
+- Cifrado de extremo a extremo **ECDH P-256 + AES-256-GCM** con autenticación mutua mediante **PIN de 6 dígitos** en PC y Android.
+- Modo **"Solo USB (bloquear Wi-Fi)"** en Android, restringiendo el servidor a `127.0.0.1` cuando solo se usa cable USB.
+- Ventana dedicada de **Configuración (`⚙`)** en la app de PC con selector de **Idioma**, **Tamaño de la interfaz** (escala persistente), **Actualizaciones** y sección **Acerca de** con enlace directo al repositorio en GitHub.
+- Logo de CamCraft en la barra superior de la app de PC y soporte completo de icono de ventana/barra de tareas en Linux Wayland y X11 (`app_id = "camcraft"`, `StartupWMClass=camcraft`).
+
+### Cambiado
+- Botón del sidebar en la app de Android simplificado a solo icono (`☰` / `✕`).
+- Empaquetado del APK cambiado a compilación **Release firmada** sin sufijo `-debug` (`camcraft-<version>.apk`).
+
 ## [0.1.2] - 2026-12-13
 
 ### Cambiado

@@ -15,11 +15,13 @@ pub struct AppConfig {
     pub use_wifi: bool,
     pub wifi_host: String,
     pub port: u16,
+    pub pairing_pin: String,
     pub auto_launch_usb: bool,
     pub local_audio_gain: f32,
     pub local_audio_muted: bool,
     pub check_updates_on_startup: bool,
     pub show_event_log: bool,
+    pub ui_scale: f32,
 }
 
 impl Default for AppConfig {
@@ -30,11 +32,13 @@ impl Default for AppConfig {
             use_wifi: false,
             wifi_host: "192.168.1.50".to_string(),
             port: DEFAULT_PORT,
+            pairing_pin: String::new(),
             auto_launch_usb: true,
             local_audio_gain: 1.0,
             local_audio_muted: false,
             check_updates_on_startup: true,
             show_event_log: false,
+            ui_scale: 1.0,
         }
     }
 }
@@ -65,10 +69,15 @@ impl AppConfig {
 
         self.port = self.port.max(1024);
         self.wifi_host = self.wifi_host.trim().to_string();
+        self.pairing_pin = self.pairing_pin.trim().to_string();
         if !self.local_audio_gain.is_finite() {
             self.local_audio_gain = 1.0;
         }
         self.local_audio_gain = self.local_audio_gain.clamp(0.0, 3.0);
+        if !self.ui_scale.is_finite() {
+            self.ui_scale = 1.0;
+        }
+        self.ui_scale = self.ui_scale.clamp(0.75, 1.75);
     }
 }
 
