@@ -4,7 +4,7 @@ Todos los cambios notables de CamCraft se documentan en este archivo.
 
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el versionado sigue [SemVer](https://semver.org/lang/es/).
 
-## [Unreleased]
+## [0.1.1] - 2026-12-13
 
 ### Añadido
 - Persistencia automática de configuración en la app de PC (`~/.config/camcraft/settings.json`) y en la app de Android (`SharedPreferences`).
