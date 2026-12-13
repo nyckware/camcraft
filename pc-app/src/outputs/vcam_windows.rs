@@ -50,7 +50,7 @@ fn to_wide(s: &str) -> Vec<u16> {
 
 fn is_directshow_filter_registered() -> bool {
     let subkey = to_wide(CLSID_REG_SUBKEY);
-    let mut hkey: HKEY = ptr::null_mut();
+    let mut hkey: HKEY = 0;
     let status = unsafe {
         RegOpenKeyExW(
             HKEY_CLASSES_ROOT,
@@ -139,7 +139,7 @@ impl WindowsShmCamera {
                 shm_w.as_ptr(),
             )
         };
-        if map_handle.is_null() {
+        if map_handle == 0 {
             bail!("CreateFileMappingW falló al crear memoria compartida para CamCraft Camera");
         }
 
@@ -150,7 +150,7 @@ impl WindowsShmCamera {
         }
 
         let mutex_handle = unsafe { CreateMutexW(ptr::null(), 0, mutex_w.as_ptr()) };
-        if mutex_handle.is_null() {
+        if mutex_handle == 0 {
             unsafe {
                 UnmapViewOfFile(view);
                 CloseHandle(map_handle);
@@ -175,10 +175,10 @@ impl Drop for WindowsShmCamera {
             if !self.view.Value.is_null() {
                 UnmapViewOfFile(self.view);
             }
-            if !self.map_handle.is_null() {
+            if self.map_handle != 0 {
                 CloseHandle(self.map_handle);
             }
-            if !self.mutex_handle.is_null() {
+            if self.mutex_handle != 0 {
                 CloseHandle(self.mutex_handle);
             }
         }
