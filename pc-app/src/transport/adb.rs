@@ -1,3 +1,5 @@
+use crate::i18n::Lang;
+use crate::tr;
 use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
 use tokio::process::Command;
@@ -23,16 +25,24 @@ fn resolve_adb_binary() -> PathBuf {
 }
 
 /// Lista los teléfonos Android detectados por `adb devices -l`.
-pub async fn list_adb_devices() -> Result<Vec<AdbDevice>> {
+pub async fn list_adb_devices(lang: Lang) -> Result<Vec<AdbDevice>> {
     let output = Command::new(resolve_adb_binary())
         .args(["devices", "-l"])
         .output()
         .await
-        .context("No se pudo ejecutar 'adb'. Verifica que android-tools o Android SDK esté instalado.")?;
+        .context(lang.pick(
+            "No se pudo ejecutar 'adb'. Verifica que android-tools o Android SDK esté instalado.",
+            "Could not run 'adb'. Make sure android-tools or the Android SDK is installed.",
+        ))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("'adb devices' devolvió error: {}", stderr.trim());
+        bail!(tr!(
+            lang,
+            "'adb devices' devolvió error: {}",
+            "'adb devices' returned an error: {}",
+            stderr.trim()
+        ));
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -68,10 +78,9 @@ pub async fn list_adb_devices() -> Result<Vec<AdbDevice>> {
 
 /// Despierta el teléfono (si tiene la pantalla apagada) e inicia automáticamente CamCraft
 /// y su servidor de streaming mediante `adb shell am start`.
-pub async fn launch_android_app(serial: Option<&str>) -> Result<()> {
+pub async fn launch_android_app(serial: Option<&str>, lang: Lang) -> Result<()> {
     let adb_bin = resolve_adb_binary();
 
-    // 1. Despertar pantalla por si estaba suspendida (necesario en Android 12-14+ para iniciar cámara)
     let mut wake_cmd = Command::new(&adb_bin);
     if let Some(s) = serial {
         wake_cmd.args(["-s", s]);
@@ -81,7 +90,6 @@ pub async fn launch_android_app(serial: Option<&str>) -> Result<()> {
         .output()
         .await;
 
-    // 2. Lanzar MainActivity con intent AUTO_START y esperar (-W) a que Android cree la Activity
     let mut start_cmd = Command::new(&adb_bin);
     if let Some(s) = serial {
         start_cmd.args(["-s", s]);
@@ -102,27 +110,35 @@ pub async fn launch_android_app(serial: Option<&str>) -> Result<()> {
         ])
         .output()
         .await
-        .context("Fallo al ejecutar 'adb shell am start'")?;
+        .context(lang.pick(
+            "Fallo al ejecutar 'adb shell am start'",
+            "Failed to run 'adb shell am start'",
+        ))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     if !output.status.success() || stdout.contains("Error:") || stderr.contains("Error:") {
         if stdout.contains("does not exist") || stderr.contains("does not exist") {
-            bail!("La app CamCraft no parece estar instalada en el teléfono.");
+            bail!(lang.pick(
+                "La app CamCraft no parece estar instalada en el teléfono.",
+                "The CamCraft app does not seem to be installed on the phone."
+            ));
         }
-        bail!(
+        bail!(tr!(
+            lang,
             "No se pudo iniciar la app en el teléfono: {} {}",
+            "Could not start the app on the phone: {} {}",
             stdout.trim(),
             stderr.trim()
-        );
+        ));
     }
 
     Ok(())
 }
 
 /// Configura `adb [-s SERIAL] forward tcp:PORT tcp:PORT` para tunelizar CamCraft por cable USB.
-pub async fn setup_usb_forward(serial: Option<&str>, port: u16) -> Result<()> {
+pub async fn setup_usb_forward(serial: Option<&str>, port: u16, lang: Lang) -> Result<()> {
     let mut cmd = Command::new(resolve_adb_binary());
     if let Some(s) = serial {
         cmd.args(["-s", s]);
@@ -132,11 +148,19 @@ pub async fn setup_usb_forward(serial: Option<&str>, port: u16) -> Result<()> {
         .args(["forward", &tcp_spec, &tcp_spec])
         .output()
         .await
-        .context("Fallo al ejecutar 'adb forward'")?;
+        .context(lang.pick(
+            "Fallo al ejecutar 'adb forward'",
+            "Failed to run 'adb forward'",
+        ))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("Error en adb forward: {}", stderr.trim());
+        bail!(tr!(
+            lang,
+            "Error en adb forward: {}",
+            "adb forward error: {}",
+            stderr.trim()
+        ));
     }
     Ok(())
 }

@@ -1,7 +1,9 @@
+use crate::i18n::Lang;
 use crate::outputs::vcam_linux::DistroDetection;
 use crate::outputs::VirtualDeviceInfo;
 use crate::protocol::{CameraInfo, StreamSettings};
 use crate::transport::adb::AdbDevice;
+use crate::updater::AvailableUpdate;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionMode {
@@ -47,6 +49,7 @@ pub struct PreviewFrame {
 #[derive(Debug, Clone)]
 pub enum UiCommand {
     RefreshSystemDevices,
+    SetLanguage(Lang),
     SetupVirtualCamera {
         mode: VcamSetupMode,
         install_missing_package: bool,
@@ -72,6 +75,10 @@ pub enum UiCommand {
         device_path: Option<String>,
     },
     SetTestPattern(bool),
+    CheckForUpdates {
+        manual: bool,
+    },
+    InstallUpdate(AvailableUpdate),
 }
 
 #[derive(Debug, Clone)]
@@ -98,5 +105,17 @@ pub enum BackendEvent {
     },
     SettingsSyncedFromDevice(StreamSettings),
     TelemetryUpdated(TelemetrySnapshot),
+    UpdateCheckFinished {
+        manual: bool,
+        result: Result<Option<AvailableUpdate>, String>,
+    },
+    UpdateInstallProgress {
+        progress: f32,
+        status: String,
+    },
+    UpdateInstallFinished {
+        success: bool,
+        message: String,
+    },
     Log(String),
 }

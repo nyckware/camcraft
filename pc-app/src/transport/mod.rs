@@ -1,5 +1,7 @@
 pub mod adb;
 
+use crate::config::AppConfig;
+use crate::i18n::Lang;
 use crate::media::{process_pcm_s16le, NativeH264Decoder, RawYuv420Frame};
 use crate::outputs::vcam_linux::{
     detect_linux_distro, discover_v4l2_devices, has_camcraft_v4l2_device,
@@ -12,6 +14,8 @@ use crate::protocol::{ControlMessage, Packet, PacketType, StreamSettings, FLAG_A
 use crate::state::{
     BackendEvent, ConnectionState, PreviewFrame, TelemetrySnapshot, UiCommand, VcamSetupMode,
 };
+use crate::tr;
+use crate::updater;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -24,14 +28,16 @@ fn now_micros() -> u64 {
 }
 
 pub async fn run_backend_loop(
+    initial_config: AppConfig,
     mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
     evt_tx: mpsc::UnboundedSender<BackendEvent>,
     frame_tx: std::sync::mpsc::SyncSender<PreviewFrame>,
     egui_ctx: egui::Context,
 ) {
-    let mut current_settings = StreamSettings::default();
-    let mut local_audio_gain: f32 = 1.0;
-    let mut local_audio_muted: bool = false;
+    let mut lang: Lang = initial_config.lang();
+    let mut current_settings = initial_config.settings;
+    let mut local_audio_gain: f32 = initial_config.local_audio_gain;
+    let mut local_audio_muted: bool = initial_config.local_audio_muted;
     let mut active_vcam: Option<Box<dyn VirtualCamera>> = None;
     let mut active_vmic: Option<Box<dyn VirtualMic>> = None;
     let mut test_pattern_enabled = false;
@@ -54,10 +60,28 @@ pub async fn run_backend_loop(
         &mut active_vcam,
         &mut active_vmic,
         &distro_info,
+        lang,
         true,
     )
     .await;
     egui_ctx.request_repaint();
+
+    if initial_config.check_updates_on_startup {
+        let evt_tx_upd = evt_tx.clone();
+        let ctx_upd = egui_ctx.clone();
+        let startup_lang = lang;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let res = updater::check_for_updates(startup_lang)
+                .await
+                .map_err(|e| format!("{e}"));
+            let _ = evt_tx_upd.send(BackendEvent::UpdateCheckFinished {
+                manual: false,
+                result: res,
+            });
+            ctx_upd.request_repaint();
+        });
+    }
 
     let mut tick_interval = tokio::time::interval(Duration::from_millis(33));
     let mut ping_interval = tokio::time::interval(Duration::from_secs(1));
@@ -67,12 +91,16 @@ pub async fn run_backend_loop(
         tokio::select! {
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
+                    UiCommand::SetLanguage(new_lang) => {
+                        lang = new_lang;
+                    }
                     UiCommand::RefreshSystemDevices => {
                         refresh_system_devices(
                             &evt_tx,
                             &mut active_vcam,
                             &mut active_vmic,
                             &distro_info,
+                            lang,
                             false,
                         ).await;
                         egui_ctx.request_repaint();
@@ -80,14 +108,30 @@ pub async fn run_backend_loop(
                     UiCommand::SetupVirtualCamera { mode, install_missing_package } => {
                         let permanent = matches!(mode, VcamSetupMode::PermanentOnBoot);
                         let action_desc = match (install_missing_package, permanent) {
-                            (true, true) => "Instalando v4l2loopback en el sistema y configurando cámara permanente...",
-                            (true, false) => "Instalando v4l2loopback en el sistema e iniciando cámara para esta sesión...",
-                            (false, true) => "Configurando cámara virtual permanente al arranque...",
-                            (false, false) => "Iniciando cámara virtual para la sesión actual...",
+                            (true, true) => lang.pick(
+                                "Instalando v4l2loopback en el sistema y configurando cámara permanente...",
+                                "Installing v4l2loopback on the system and configuring permanent virtual camera...",
+                            ),
+                            (true, false) => lang.pick(
+                                "Instalando v4l2loopback en el sistema e iniciando cámara para esta sesión...",
+                                "Installing v4l2loopback on the system and starting camera for this session...",
+                            ),
+                            (false, true) => lang.pick(
+                                "Configurando cámara virtual permanente al arranque...",
+                                "Configuring permanent virtual camera on boot...",
+                            ),
+                            (false, false) => lang.pick(
+                                "Iniciando cámara virtual para la sesión actual...",
+                                "Starting virtual camera for the current session...",
+                            ),
                         };
                         let _ = evt_tx.send(BackendEvent::Log(action_desc.to_string()));
                         let _ = evt_tx.send(BackendEvent::VirtualCameraSetupProgress(
-                            "Esperando contraseña de administrador (Polkit)...".to_string()
+                            lang.pick(
+                                "Esperando contraseña de administrador (Polkit)...",
+                                "Waiting for administrator password (Polkit)...",
+                            )
+                            .to_string()
                         ));
                         egui_ctx.request_repaint();
 
@@ -95,12 +139,14 @@ pub async fn run_backend_loop(
                         let ctx_clone = egui_ctx.clone();
                         let done_tx = vcam_done_tx.clone();
                         let distro_clone = distro_info.clone();
+                        let task_lang = lang;
 
                         tokio::spawn(async move {
                             let res = setup_or_install_vcam(
                                 install_missing_package,
                                 permanent,
                                 &distro_clone,
+                                task_lang,
                                 |line| {
                                     let _ = evt_tx_clone.send(BackendEvent::Log(line.clone()));
                                     let _ = evt_tx_clone.send(BackendEvent::VirtualCameraSetupProgress(line));
@@ -112,11 +158,17 @@ pub async fn run_backend_loop(
                             match res {
                                 Ok(()) => {
                                     let ok_msg = if permanent {
-                                        "Cámara virtual instalada y configurada de forma permanente.".to_string()
+                                        task_lang.pick(
+                                            "Cámara virtual instalada y configurada de forma permanente.",
+                                            "Virtual camera installed and configured permanently.",
+                                        )
                                     } else {
-                                        "Cámara virtual instalada y activa para esta sesión.".to_string()
+                                        task_lang.pick(
+                                            "Cámara virtual instalada y activa para esta sesión.",
+                                            "Virtual camera installed and active for this session.",
+                                        )
                                     };
-                                    let _ = done_tx.send(Ok(ok_msg));
+                                    let _ = done_tx.send(Ok(ok_msg.to_string()));
                                 }
                                 Err(e) => {
                                     let _ = done_tx.send(Err(format!("{e}")));
@@ -129,11 +181,22 @@ pub async fn run_backend_loop(
                         if let Some(path) = device_path {
                             match LinuxV4l2Camera::open(&path) {
                                 Ok(cam) => {
-                                    let _ = evt_tx.send(BackendEvent::Log(format!("Cámara virtual seleccionada: {path}")));
+                                    let _ = evt_tx.send(BackendEvent::Log(tr!(
+                                        lang,
+                                        "Cámara virtual seleccionada: {}",
+                                        "Virtual camera selected: {}",
+                                        path
+                                    )));
                                     active_vcam = Some(Box::new(cam));
                                 }
                                 Err(e) => {
-                                    let _ = evt_tx.send(BackendEvent::Log(format!("Error abriendo {path}: {e}")));
+                                    let _ = evt_tx.send(BackendEvent::Log(tr!(
+                                        lang,
+                                        "Error abriendo {}: {}",
+                                        "Failed to open {}: {}",
+                                        path,
+                                        e
+                                    )));
                                 }
                             }
                         }
@@ -142,9 +205,12 @@ pub async fn run_backend_loop(
                     UiCommand::SetTestPattern(enabled) => {
                         test_pattern_enabled = enabled;
                         let msg = if enabled {
-                            "Patrón de prueba activado (enviando a vista previa y v4l2loopback)"
+                            lang.pick(
+                                "Patrón de prueba activado (enviando a vista previa y v4l2loopback)",
+                                "Test pattern enabled (sending to preview and v4l2loopback)",
+                            )
                         } else {
-                            "Patrón de prueba detenido"
+                            lang.pick("Patrón de prueba detenido", "Test pattern stopped")
                         };
                         let _ = evt_tx.send(BackendEvent::Log(msg.to_string()));
                         egui_ctx.request_repaint();
@@ -156,7 +222,7 @@ pub async fn run_backend_loop(
                     UiCommand::ConnectUsb { serial, port, auto_launch_app } => {
                         disconnect_current(&mut tcp_writer, &mut reader_abort, &mut decoder);
 
-                        let resolved_serial = match resolve_usb_target(serial, &evt_tx).await {
+                        let resolved_serial = match resolve_usb_target(serial, lang, &evt_tx).await {
                             Ok(s) => s,
                             Err(msg) => {
                                 let _ = evt_tx.send(BackendEvent::ConnectionChanged(ConnectionState::Error(msg.clone())));
@@ -172,22 +238,29 @@ pub async fn run_backend_loop(
 
                         if auto_launch_app {
                             let _ = evt_tx.send(BackendEvent::Log(
-                                "Iniciando CamCraft automáticamente en el teléfono por USB...".to_string(),
+                                lang.pick(
+                                    "Iniciando CamCraft automáticamente en el teléfono por USB...",
+                                    "Auto-launching CamCraft on the phone over USB...",
+                                )
+                                .to_string(),
                             ));
                             egui_ctx.request_repaint();
-                            match adb::launch_android_app(resolved_serial.as_deref()).await {
+                            match adb::launch_android_app(resolved_serial.as_deref(), lang).await {
                                 Ok(()) => {
                                     tokio::time::sleep(Duration::from_millis(350)).await;
                                 }
                                 Err(e) => {
-                                    let _ = evt_tx.send(BackendEvent::Log(format!(
-                                        "Aviso al auto-iniciar app Android: {e} (intentando conectar igualmente...)"
+                                    let _ = evt_tx.send(BackendEvent::Log(tr!(
+                                        lang,
+                                        "Aviso al auto-iniciar app Android: {} (intentando conectar igualmente...)",
+                                        "Auto-launch Android app warning: {} (trying to connect anyway...)",
+                                        e
                                     )));
                                 }
                             }
                         }
 
-                        match adb::setup_usb_forward(resolved_serial.as_deref(), port).await {
+                        match adb::setup_usb_forward(resolved_serial.as_deref(), port, lang).await {
                             Ok(()) => {
                                 let addr = format!("127.0.0.1:{port}");
                                 let max_attempts = if auto_launch_app { 6 } else { 2 };
@@ -195,6 +268,7 @@ pub async fn run_backend_loop(
                                     &addr,
                                     &label,
                                     max_attempts,
+                                    lang,
                                     &current_settings,
                                     &mut tcp_writer,
                                     &mut reader_abort,
@@ -207,7 +281,12 @@ pub async fn run_backend_loop(
                             Err(e) => {
                                 let msg = format!("{e}");
                                 let _ = evt_tx.send(BackendEvent::ConnectionChanged(ConnectionState::Error(msg.clone())));
-                                let _ = evt_tx.send(BackendEvent::Log(format!("Error USB ADB: {msg}")));
+                                let _ = evt_tx.send(BackendEvent::Log(tr!(
+                                    lang,
+                                    "Error USB ADB: {}",
+                                    "USB ADB error: {}",
+                                    msg
+                                )));
                             }
                         }
                         egui_ctx.request_repaint();
@@ -223,6 +302,7 @@ pub async fn run_backend_loop(
                             &addr,
                             &label,
                             1,
+                            lang,
                             &current_settings,
                             &mut tcp_writer,
                             &mut reader_abort,
@@ -236,7 +316,9 @@ pub async fn run_backend_loop(
                     UiCommand::Disconnect => {
                         disconnect_current(&mut tcp_writer, &mut reader_abort, &mut decoder);
                         let _ = evt_tx.send(BackendEvent::ConnectionChanged(ConnectionState::Disconnected));
-                        let _ = evt_tx.send(BackendEvent::Log("Desconectado.".to_string()));
+                        let _ = evt_tx.send(BackendEvent::Log(
+                            lang.pick("Desconectado.", "Disconnected.").to_string()
+                        ));
                         egui_ctx.request_repaint();
                     }
                     UiCommand::UpdateSettings(new_settings) => {
@@ -270,6 +352,64 @@ pub async fn run_backend_loop(
                             }
                         }
                     }
+                    UiCommand::CheckForUpdates { manual } => {
+                        let evt_tx_upd = evt_tx.clone();
+                        let ctx_upd = egui_ctx.clone();
+                        let task_lang = lang;
+                        tokio::spawn(async move {
+                            let res = updater::check_for_updates(task_lang)
+                                .await
+                                .map_err(|e| format!("{e}"));
+                            let _ = evt_tx_upd.send(BackendEvent::UpdateCheckFinished {
+                                manual,
+                                result: res,
+                            });
+                            ctx_upd.request_repaint();
+                        });
+                    }
+                    UiCommand::InstallUpdate(update) => {
+                        let evt_tx_upd = evt_tx.clone();
+                        let ctx_upd = egui_ctx.clone();
+                        let task_lang = lang;
+                        tokio::spawn(async move {
+                            let res = updater::download_and_install_update(
+                                &update,
+                                task_lang,
+                                |progress, status| {
+                                    let _ = evt_tx_upd.send(BackendEvent::UpdateInstallProgress {
+                                        progress,
+                                        status,
+                                    });
+                                    ctx_upd.request_repaint();
+                                },
+                            )
+                            .await;
+
+                            match res {
+                                Ok(msg) => {
+                                    let _ = evt_tx_upd.send(BackendEvent::Log(msg.clone()));
+                                    let _ = evt_tx_upd.send(BackendEvent::UpdateInstallFinished {
+                                        success: true,
+                                        message: msg,
+                                    });
+                                }
+                                Err(e) => {
+                                    let err = format!("{e}");
+                                    let _ = evt_tx_upd.send(BackendEvent::Log(tr!(
+                                        task_lang,
+                                        "Error instalando actualización: {}",
+                                        "Update installation error: {}",
+                                        err
+                                    )));
+                                    let _ = evt_tx_upd.send(BackendEvent::UpdateInstallFinished {
+                                        success: false,
+                                        message: err,
+                                    });
+                                }
+                            }
+                            ctx_upd.request_repaint();
+                        });
+                    }
                 }
             }
 
@@ -279,6 +419,7 @@ pub async fn run_backend_loop(
                     &mut active_vcam,
                     &mut active_vmic,
                     &distro_info,
+                    lang,
                     false,
                 ).await;
                 match vcam_res {
@@ -290,8 +431,11 @@ pub async fn run_backend_loop(
                         });
                     }
                     Err(err_msg) => {
-                        let _ = evt_tx.send(BackendEvent::Log(format!(
-                            "Error en instalación/activación de cámara virtual: {err_msg}"
+                        let _ = evt_tx.send(BackendEvent::Log(tr!(
+                            lang,
+                            "Error en instalación/activación de cámara virtual: {}",
+                            "Virtual camera setup/install error: {}",
+                            err_msg
                         )));
                         let _ = evt_tx.send(BackendEvent::VirtualCameraSetupFinished {
                             success: false,
@@ -312,7 +456,12 @@ pub async fn run_backend_loop(
                                     match NativeH264Decoder::new() {
                                         Ok(d) => decoder = Some(d),
                                         Err(e) => {
-                                            let _ = evt_tx.send(BackendEvent::Log(format!("Error iniciando decodificador OpenH264: {e}")));
+                                            let _ = evt_tx.send(BackendEvent::Log(tr!(
+                                                lang,
+                                                "Error iniciando decodificador OpenH264: {}",
+                                                "Failed to initialize OpenH264 decoder: {}",
+                                                e
+                                            )));
                                         }
                                     }
                                 }
@@ -322,6 +471,7 @@ pub async fn run_backend_loop(
                                             dispatch_video_frame(
                                                 &yuv,
                                                 &current_settings,
+                                                lang,
                                                 &mut active_vcam,
                                                 &frame_tx,
                                                 &evt_tx,
@@ -364,7 +514,12 @@ pub async fn run_backend_loop(
                                     match ctrl {
                                         ControlMessage::DeviceHello { device_model, cameras, .. } => {
                                             telemetry.device_model = Some(device_model.clone());
-                                            let _ = evt_tx.send(BackendEvent::Log(format!("Teléfono sincronizado: {device_model}")));
+                                            let _ = evt_tx.send(BackendEvent::Log(tr!(
+                                                lang,
+                                                "Teléfono sincronizado: {}",
+                                                "Phone synced: {}",
+                                                device_model
+                                            )));
                                             let _ = evt_tx.send(BackendEvent::DeviceCapabilities { device_model, cameras });
                                             let _ = evt_tx.send(BackendEvent::TelemetryUpdated(telemetry.clone()));
                                             egui_ctx.request_repaint();
@@ -394,7 +549,11 @@ pub async fn run_backend_loop(
                                             }
                                             let _ = evt_tx.send(BackendEvent::SettingsSyncedFromDevice(settings));
                                             let _ = evt_tx.send(BackendEvent::Log(
-                                                "Ajustes actualizados desde el teléfono.".to_string(),
+                                                lang.pick(
+                                                    "Ajustes actualizados desde el teléfono.",
+                                                    "Settings updated from the phone.",
+                                                )
+                                                .to_string(),
                                             ));
                                             egui_ctx.request_repaint();
                                         }
@@ -422,7 +581,12 @@ pub async fn run_backend_loop(
                     Err(err_msg) => {
                         disconnect_current(&mut tcp_writer, &mut reader_abort, &mut decoder);
                         let _ = evt_tx.send(BackendEvent::ConnectionChanged(ConnectionState::Disconnected));
-                        let _ = evt_tx.send(BackendEvent::Log(format!("Conexión finalizada: {err_msg}")));
+                        let _ = evt_tx.send(BackendEvent::Log(tr!(
+                            lang,
+                            "Conexión finalizada: {}",
+                            "Connection closed: {}",
+                            err_msg
+                        )));
                         egui_ctx.request_repaint();
                     }
                 }
@@ -439,6 +603,7 @@ pub async fn run_backend_loop(
                     dispatch_video_frame(
                         &yuv,
                         &current_settings,
+                        lang,
                         &mut active_vcam,
                         &frame_tx,
                         &evt_tx,
@@ -462,18 +627,21 @@ pub async fn run_backend_loop(
 
 async fn resolve_usb_target(
     preferred_serial: Option<String>,
+    lang: Lang,
     evt_tx: &mpsc::UnboundedSender<BackendEvent>,
 ) -> Result<Option<String>, String> {
-    let devs = adb::list_adb_devices()
+    let devs = adb::list_adb_devices(lang)
         .await
-        .map_err(|e| format!("No se pudo consultar ADB: {e}"))?;
+        .map_err(|e| tr!(lang, "No se pudo consultar ADB: {}", "Could not query ADB: {}", e))?;
     let _ = evt_tx.send(BackendEvent::AdbDevicesUpdated(devs.clone()));
 
     if devs.is_empty() {
-        return Err(
-            "No se detectó ningún teléfono por USB. Conecta el cable y activa Depuración USB."
-                .to_string(),
-        );
+        return Err(lang
+            .pick(
+                "No se detectó ningún teléfono por USB. Conecta el cable y activa Depuración USB.",
+                "No phone detected over USB. Connect the cable and enable USB Debugging.",
+            )
+            .to_string());
     }
 
     let chosen = if let Some(pref) = preferred_serial {
@@ -485,15 +653,20 @@ async fn resolve_usb_target(
 
     if let Some(dev) = chosen {
         if dev.state == "unauthorized" {
-            return Err(format!(
+            return Err(tr!(
+                lang,
                 "El teléfono {} está 'unauthorized'. Desbloquéalo y acepta el permiso de Depuración USB.",
+                "Phone {} is 'unauthorized'. Unlock it and accept the USB Debugging prompt.",
                 dev.model
             ));
         }
         if dev.state != "device" {
-            return Err(format!(
+            return Err(tr!(
+                lang,
                 "El teléfono {} está en estado '{}'.",
-                dev.model, dev.state
+                "Phone {} is in '{}' state.",
+                dev.model,
+                dev.state
             ));
         }
         Ok(Some(dev.serial))
@@ -505,6 +678,7 @@ async fn resolve_usb_target(
 fn dispatch_video_frame(
     yuv: &RawYuv420Frame,
     settings: &StreamSettings,
+    lang: Lang,
     active_vcam: &mut Option<Box<dyn VirtualCamera>>,
     frame_tx: &std::sync::mpsc::SyncSender<PreviewFrame>,
     evt_tx: &mpsc::UnboundedSender<BackendEvent>,
@@ -520,9 +694,12 @@ fn dispatch_video_frame(
             .configure(v_w, v_h)
             .and_then(|_| vcam.write_yuyv_frame(&yuyv))
         {
-            let _ = evt_tx.send(BackendEvent::Log(format!(
-                "Desactivando salida V4L2 ({}) por error: {e}",
-                vcam.device_path()
+            let _ = evt_tx.send(BackendEvent::Log(tr!(
+                lang,
+                "Desactivando salida V4L2 ({}) por error: {}",
+                "Disabling V4L2 output ({}) due to error: {}",
+                vcam.device_path(),
+                e
             )));
             *active_vcam = None;
         }
@@ -542,14 +719,20 @@ async fn refresh_system_devices(
     active_vcam: &mut Option<Box<dyn VirtualCamera>>,
     active_vmic: &mut Option<Box<dyn VirtualMic>>,
     distro: &crate::outputs::vcam_linux::DistroDetection,
+    lang: Lang,
     prompt_if_vcam_missing: bool,
 ) {
-    match adb::list_adb_devices().await {
+    match adb::list_adb_devices(lang).await {
         Ok(devs) => {
             let _ = evt_tx.send(BackendEvent::AdbDevicesUpdated(devs));
         }
         Err(e) => {
-            let _ = evt_tx.send(BackendEvent::Log(format!("ADB no disponible: {e}")));
+            let _ = evt_tx.send(BackendEvent::Log(tr!(
+                lang,
+                "ADB no disponible: {}",
+                "ADB unavailable: {}",
+                e
+            )));
             let _ = evt_tx.send(BackendEvent::AdbDevicesUpdated(Vec::new()));
         }
     }
@@ -569,9 +752,12 @@ async fn refresh_system_devices(
             .find(|d| d.name.to_lowercase().contains("camcraft"))
         {
             if let Ok(opened) = LinuxV4l2Camera::open(&camcraft_dev.path) {
-                let _ = evt_tx.send(BackendEvent::Log(format!(
+                let _ = evt_tx.send(BackendEvent::Log(tr!(
+                    lang,
                     "Cámara virtual activa: {} ({})",
-                    camcraft_dev.path, camcraft_dev.name
+                    "Virtual camera active: {} ({})",
+                    camcraft_dev.path,
+                    camcraft_dev.name
                 )));
                 *active_vcam = Some(Box::new(opened));
             }
@@ -595,7 +781,11 @@ async fn refresh_system_devices(
         if let Ok(mic) = LinuxPulseVirtualMic::try_start() {
             if mic.is_active() {
                 let _ = evt_tx.send(BackendEvent::Log(
-                    "Micrófono virtual 'CamCraft Mic' listo automáticamente.".to_string(),
+                    lang.pick(
+                        "Micrófono virtual 'CamCraft Mic' listo automáticamente.",
+                        "Virtual microphone 'CamCraft Mic' ready automatically.",
+                    )
+                    .to_string(),
                 ));
                 *active_vmic = Some(Box::new(mic));
             }
@@ -621,6 +811,7 @@ async fn connect_tcp(
     addr: &str,
     label: &str,
     max_attempts: usize,
+    lang: Lang,
     settings: &StreamSettings,
     tcp_writer: &mut Option<tokio::net::tcp::OwnedWriteHalf>,
     reader_abort: &mut Option<tokio::task::AbortHandle>,
@@ -643,7 +834,12 @@ async fn connect_tcp(
                 };
                 if let Ok(pkt) = Packet::control(&init_msg, now_micros()) {
                     if let Err(e) = pkt.write_to(&mut write_half).await {
-                        last_err = format!("Error enviando handshake inicial: {e}");
+                        last_err = tr!(
+                            lang,
+                            "Error enviando handshake inicial: {}",
+                            "Failed sending initial handshake: {}",
+                            e
+                        );
                         if attempt < attempts {
                             tokio::time::sleep(Duration::from_millis(350)).await;
                             continue;
@@ -687,25 +883,48 @@ async fn connect_tcp(
                         let _ = evt_tx.send(BackendEvent::ConnectionChanged(
                             ConnectionState::Connected(label.to_string()),
                         ));
-                        let _ = evt_tx.send(BackendEvent::Log(format!(
-                            "Conectado exitosamente a {label}"
+                        let _ = evt_tx.send(BackendEvent::Log(tr!(
+                            lang,
+                            "Conectado exitosamente a {}",
+                            "Connected successfully to {}",
+                            label
                         )));
                         return;
                     }
                     Ok(Err(e)) => {
-                        last_err = format!("El servidor del teléfono aún no responde ({e})");
+                        last_err = tr!(
+                            lang,
+                            "El servidor del teléfono aún no responde ({})",
+                            "Phone server is not responding yet ({})",
+                            e
+                        );
                     }
                     Err(_) => {
-                        last_err =
-                            "Tiempo de espera agotado esperando saludo del teléfono".to_string();
+                        last_err = lang
+                            .pick(
+                                "Tiempo de espera agotado esperando saludo del teléfono",
+                                "Timed out waiting for phone handshake",
+                            )
+                            .to_string();
                     }
                 }
             }
             Ok(Err(e)) => {
-                last_err = format!("No se pudo conectar a {addr}: {e}");
+                last_err = tr!(
+                    lang,
+                    "No se pudo conectar a {}: {}",
+                    "Could not connect to {}: {}",
+                    addr,
+                    e
+                );
             }
             Err(_) => {
-                last_err = format!("Tiempo de espera agotado conectando a {addr}");
+                last_err = tr!(
+                    lang,
+                    "Tiempo de espera agotado conectando a {}",
+                    "Timed out connecting to {}",
+                    addr
+                );
             }
         }
 

@@ -1,4 +1,6 @@
+use crate::i18n::Lang;
 use crate::outputs::{VirtualCamera, VirtualDeviceInfo};
+use crate::tr;
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -31,8 +33,34 @@ pub struct DistroDetection {
     pub pretty_name: String,
     pub kernel_release: String,
     pub family: DistroFamily,
-    pub packages_summary: String,
     pub install_script: Option<String>,
+}
+
+impl DistroDetection {
+    pub fn packages_summary(&self, lang: Lang) -> &'static str {
+        match self.family {
+            DistroFamily::Fedora => lang.pick(
+                "Repositorio RPM Fusion Free (si falta), akmod-v4l2loopback y kernel-devel (compilado con akmods)",
+                "RPM Fusion Free repository (if missing), akmod-v4l2loopback, and kernel-devel (built with akmods)",
+            ),
+            DistroFamily::DebianUbuntu => lang.pick(
+                "v4l2loopback-dkms y linux-headers para el kernel actual (vía apt-get)",
+                "v4l2loopback-dkms and linux-headers for the running kernel (via apt-get)",
+            ),
+            DistroFamily::Arch => lang.pick(
+                "v4l2loopback-dkms (vía pacman)",
+                "v4l2loopback-dkms (via pacman)",
+            ),
+            DistroFamily::OpenSuse => lang.pick(
+                "v4l2loopback-kmp-default (vía zypper)",
+                "v4l2loopback-kmp-default (via zypper)",
+            ),
+            DistroFamily::Unknown => lang.pick(
+                "Distribución no reconocida automáticamente (instala v4l2loopback manualmente)",
+                "Distribution not recognized automatically (install v4l2loopback manually)",
+            ),
+        }
+    }
 }
 
 #[repr(C)]
@@ -159,66 +187,50 @@ pub fn detect_linux_distro() -> DistroDetection {
         DistroFamily::Unknown
     };
 
-    let (packages_summary, install_script) = match family {
-        DistroFamily::Fedora => (
-            "Repositorio RPM Fusion Free (si falta), akmod-v4l2loopback y kernel-devel (compilado con akmods)".to_string(),
-            Some(
-                "echo '[CamCraft] Verificando repositorio RPM Fusion Free...'; \
-                 FEDVER=$(rpm -E %fedora); \
-                 if ! rpm -q rpmfusion-free-release >/dev/null 2>&1; then \
-                     dnf install -y \"https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-${FEDVER}.noarch.rpm\" \
-                     || dnf install -y https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-rawhide.noarch.rpm; \
-                 fi; \
-                 echo '[CamCraft] Instalando akmod-v4l2loopback y cabeceras del kernel actual...'; \
-                 dnf install -y akmod-v4l2loopback \"kernel-devel-uname-r == $(uname -r)\" \
-                 || dnf install -y akmod-v4l2loopback kernel-devel; \
-                 echo '[CamCraft] Compilando módulo v4l2loopback con akmods para el kernel actual...'; \
-                 akmods --force --kernels \"$(uname -r)\"; \
-                 depmod -a"
-                    .to_string(),
-            ),
+    let install_script = match family {
+        DistroFamily::Fedora => Some(
+            "echo '[CamCraft] Checking RPM Fusion Free repository...'; \
+             FEDVER=$(rpm -E %fedora); \
+             if ! rpm -q rpmfusion-free-release >/dev/null 2>&1; then \
+                 dnf install -y \"https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-${FEDVER}.noarch.rpm\" \
+                 || dnf install -y https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-rawhide.noarch.rpm; \
+             fi; \
+             echo '[CamCraft] Installing akmod-v4l2loopback and kernel headers...'; \
+             dnf install -y akmod-v4l2loopback \"kernel-devel-uname-r == $(uname -r)\" \
+             || dnf install -y akmod-v4l2loopback kernel-devel; \
+             echo '[CamCraft] Building v4l2loopback module with akmods...'; \
+             akmods --force --kernels \"$(uname -r)\"; \
+             depmod -a"
+                .to_string(),
         ),
-        DistroFamily::DebianUbuntu => (
-            "v4l2loopback-dkms y linux-headers para el kernel actual (vía apt-get)".to_string(),
-            Some(
-                "export DEBIAN_FRONTEND=noninteractive; \
-                 echo '[CamCraft] Actualizando índices APT...'; \
-                 apt-get update; \
-                 echo '[CamCraft] Instalando v4l2loopback-dkms y cabeceras del kernel...'; \
-                 apt-get install -y v4l2loopback-dkms \"linux-headers-$(uname -r)\" || apt-get install -y v4l2loopback-dkms; \
-                 depmod -a"
-                    .to_string(),
-            ),
+        DistroFamily::DebianUbuntu => Some(
+            "export DEBIAN_FRONTEND=noninteractive; \
+             echo '[CamCraft] Updating APT package lists...'; \
+             apt-get update; \
+             echo '[CamCraft] Installing v4l2loopback-dkms and kernel headers...'; \
+             apt-get install -y v4l2loopback-dkms \"linux-headers-$(uname -r)\" || apt-get install -y v4l2loopback-dkms; \
+             depmod -a"
+                .to_string(),
         ),
-        DistroFamily::Arch => (
-            "v4l2loopback-dkms (vía pacman)".to_string(),
-            Some(
-                "echo '[CamCraft] Instalando v4l2loopback-dkms con pacman...'; \
-                 pacman -Sy --noconfirm --needed v4l2loopback-dkms; \
-                 depmod -a"
-                    .to_string(),
-            ),
+        DistroFamily::Arch => Some(
+            "echo '[CamCraft] Installing v4l2loopback-dkms with pacman...'; \
+             pacman -Sy --noconfirm --needed v4l2loopback-dkms; \
+             depmod -a"
+                .to_string(),
         ),
-        DistroFamily::OpenSuse => (
-            "v4l2loopback-kmp-default (vía zypper)".to_string(),
-            Some(
-                "echo '[CamCraft] Instalando v4l2loopback-kmp-default con zypper...'; \
-                 zypper --non-interactive install v4l2loopback-kmp-default; \
-                 depmod -a"
-                    .to_string(),
-            ),
+        DistroFamily::OpenSuse => Some(
+            "echo '[CamCraft] Installing v4l2loopback-kmp-default with zypper...'; \
+             zypper --non-interactive install v4l2loopback-kmp-default; \
+             depmod -a"
+                .to_string(),
         ),
-        DistroFamily::Unknown => (
-            "Distribución no reconocida automáticamente (instala v4l2loopback manualmente)".to_string(),
-            None,
-        ),
+        DistroFamily::Unknown => None,
     };
 
     DistroDetection {
         pretty_name,
         kernel_release,
         family,
-        packages_summary,
         install_script,
     }
 }
@@ -261,7 +273,7 @@ fn build_load_and_persist_snippet(permanent: bool) -> String {
 }
 
 /// Ejecuta un script privilegiado con `pkexec /bin/sh -c` reportando su salida línea por línea en vivo.
-async fn run_pkexec_script_streaming<F>(script: &str, mut on_line: F) -> Result<()>
+async fn run_pkexec_script_streaming<F>(script: &str, lang: Lang, mut on_line: F) -> Result<()>
 where
     F: FnMut(String),
 {
@@ -271,10 +283,13 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("No se pudo ejecutar 'pkexec' para solicitar autorización del sistema")?;
+        .context(lang.pick(
+            "No se pudo ejecutar 'pkexec' para solicitar autorización del sistema",
+            "Could not run 'pkexec' to request system authorization",
+        ))?;
 
-    let stdout = child.stdout.take().context("stdout no disponible")?;
-    let stderr = child.stderr.take().context("stderr no disponible")?;
+    let stdout = child.stdout.take().context("stdout not available")?;
+    let stderr = child.stderr.take().context("stderr not available")?;
 
     let mut out_lines = BufReader::new(stdout).lines();
     let mut err_lines = BufReader::new(stderr).lines();
@@ -319,20 +334,24 @@ where
         if joined_err.contains("Key was rejected by service")
             || joined_err.contains("Required key not available")
         {
-            bail!(
-                "El paquete se instaló, pero UEFI Secure Boot bloqueó la carga del módulo sin firmar ({joined_err}). \
-                 Desactiva Secure Boot en BIOS o firma la clave de akmods con mokutil."
-            );
+            bail!(tr!(
+                lang,
+                "El paquete se instaló, pero UEFI Secure Boot bloqueó la carga del módulo sin firmar ({}). Desactiva Secure Boot en BIOS o firma la clave de akmods con mokutil.",
+                "The package was installed, but UEFI Secure Boot blocked loading the unsigned module ({}). Disable Secure Boot in BIOS or enroll the akmods key with mokutil.",
+                joined_err
+            ));
         }
-        bail!(
-            "La operación finalizó con código {:?}: {}",
-            status.code(),
-            if joined_err.is_empty() {
-                "Autorización cancelada o error en el comando."
-            } else {
-                &joined_err
-            }
+        let fallback_err = lang.pick(
+            "Autorización cancelada o error en el comando.",
+            "Authorization cancelled or command failed.",
         );
+        bail!(tr!(
+            lang,
+            "La operación finalizó con código {:?}: {}",
+            "Operation exited with code {:?}: {}",
+            status.code(),
+            if joined_err.is_empty() { fallback_err } else { &joined_err }
+        ));
     }
 
     Ok(())
@@ -344,6 +363,7 @@ pub async fn setup_or_install_vcam<F>(
     install_missing_package: bool,
     permanent: bool,
     distro: &DistroDetection,
+    lang: Lang,
     on_line: F,
 ) -> Result<()>
 where
@@ -352,17 +372,19 @@ where
     let load_snippet = build_load_and_persist_snippet(permanent);
     let combined_script = if install_missing_package {
         let Some(pkg_script) = &distro.install_script else {
-            bail!(
+            bail!(tr!(
+                lang,
                 "No hay receta automática para '{}'. Instala el paquete v4l2loopback con el gestor de tu distribución.",
+                "No automatic recipe for '{}'. Install the v4l2loopback package using your distro's package manager.",
                 distro.pretty_name
-            );
+            ));
         };
         format!("{pkg_script}; {load_snippet}")
     } else {
         load_snippet
     };
 
-    run_pkexec_script_streaming(&combined_script, on_line).await
+    run_pkexec_script_streaming(&combined_script, lang, on_line).await
 }
 
 /// Escanea `/sys/class/video4linux` para listar dispositivos V4L2 disponibles,
