@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod config;
 mod crypto;
@@ -11,7 +13,9 @@ mod updater;
 
 use crate::app::CamCraftApp;
 use crate::state::{BackendEvent, PreviewFrame, UiCommand};
+#[cfg(target_os = "linux")]
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 
@@ -21,6 +25,7 @@ pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 /// asociando `app_id = "camcraft"` con `camcraft.desktop` + `hicolor/.../camcraft.png`.
 /// Si la app se ejecuta como binario suelto (sin instalar .rpm/.deb), registra el icono
 /// en `~/.local/share/` para que aparezca de inmediato en la ventana y el dock.
+#[cfg(target_os = "linux")]
 fn ensure_linux_desktop_icon() {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return;
@@ -64,6 +69,7 @@ fn main() -> eframe::Result<()> {
         )
         .init();
 
+    #[cfg(target_os = "linux")]
     ensure_linux_desktop_icon();
 
     let initial_config = config::load_or_default();

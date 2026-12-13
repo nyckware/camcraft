@@ -5,13 +5,12 @@ use crate::config::AppConfig;
 use crate::crypto::{CipherChannel, ClientHandshakeState};
 use crate::i18n::Lang;
 use crate::media::{process_pcm_s16le, NativeH264Decoder, RawYuv420Frame};
-use crate::outputs::vcam_linux::{
-    detect_linux_distro, discover_v4l2_devices, has_camcraft_v4l2_device,
-    is_permanent_vcam_installed, is_v4l2loopback_module_installed, setup_or_install_vcam,
-    LinuxV4l2Camera,
+use crate::outputs::{
+    detect_platform_info, discover_vcam_devices, ensure_virtual_mic, has_camcraft_vcam,
+    is_permanent_vcam_installed, is_vcam_module_installed, open_virtual_camera,
+    setup_or_install_vcam, should_prompt_vcam_setup, try_start_virtual_mic, DistroDetection,
+    VirtualCamera, VirtualMic,
 };
-use crate::outputs::vmic_linux::{ensure_camcraft_virtual_mic, LinuxPulseVirtualMic};
-use crate::outputs::{VirtualCamera, VirtualMic};
 use crate::protocol::{ControlMessage, Packet, PacketType, StreamSettings, FLAG_AUDIO_OPUS};
 use crate::state::{
     BackendEvent, ConnectionState, PreviewFrame, TelemetrySnapshot, UiCommand, VcamSetupMode,
@@ -82,7 +81,7 @@ pub async fn run_backend_loop(
 
     mdns::spawn_mdns_browser(evt_tx.clone(), egui_ctx.clone());
 
-    let distro_info = detect_linux_distro();
+    let distro_info = detect_platform_info();
     let (vcam_done_tx, mut vcam_done_rx) = mpsc::unbounded_channel::<Result<String, String>>();
 
     let mut tcp_writer: Option<EncryptedWriter> = None;
@@ -224,7 +223,7 @@ pub async fn run_backend_loop(
                     UiCommand::SelectVirtualCamera { device_path } => {
                         active_vcam = None;
                         if let Some(path) = device_path {
-                            match LinuxV4l2Camera::open(&path) {
+                            match open_virtual_camera(&path) {
                                 Ok(cam) => {
                                     let _ = evt_tx.send(BackendEvent::Log(tr!(
                                         lang,
@@ -232,7 +231,7 @@ pub async fn run_backend_loop(
                                         "Virtual camera selected: {}",
                                         path
                                     )));
-                                    active_vcam = Some(Box::new(cam));
+                                    active_vcam = Some(cam);
                                 }
                                 Err(e) => {
                                     let _ = evt_tx.send(BackendEvent::Log(tr!(
@@ -872,7 +871,7 @@ async fn refresh_system_devices(
     evt_tx: &mpsc::UnboundedSender<BackendEvent>,
     active_vcam: &mut Option<Box<dyn VirtualCamera>>,
     active_vmic: &mut Option<Box<dyn VirtualMic>>,
-    distro: &crate::outputs::vcam_linux::DistroDetection,
+    distro: &DistroDetection,
     lang: Lang,
     prompt_if_vcam_missing: bool,
 ) {
@@ -891,12 +890,12 @@ async fn refresh_system_devices(
         }
     }
 
-    let vcams = discover_v4l2_devices();
-    let camcraft_vcam_present = has_camcraft_v4l2_device(&vcams);
+    let vcams = discover_vcam_devices();
+    let camcraft_vcam_present = has_camcraft_vcam(&vcams);
     let module_installed = if camcraft_vcam_present {
         true
     } else {
-        is_v4l2loopback_module_installed().await
+        is_vcam_module_installed().await
     };
     let permanent_installed = is_permanent_vcam_installed();
 
@@ -905,7 +904,7 @@ async fn refresh_system_devices(
             .iter()
             .find(|d| d.name.to_lowercase().contains("camcraft"))
         {
-            if let Ok(opened) = LinuxV4l2Camera::open(&camcraft_dev.path) {
+            if let Ok(opened) = open_virtual_camera(&camcraft_dev.path) {
                 let _ = evt_tx.send(BackendEvent::Log(tr!(
                     lang,
                     "Cámara virtual activa: {} ({})",
@@ -913,7 +912,7 @@ async fn refresh_system_devices(
                     camcraft_dev.path,
                     camcraft_dev.name
                 )));
-                *active_vcam = Some(Box::new(opened));
+                *active_vcam = Some(opened);
             }
         }
     }
@@ -926,13 +925,13 @@ async fn refresh_system_devices(
         distro: distro.clone(),
     });
 
-    if prompt_if_vcam_missing && !camcraft_vcam_present {
+    if prompt_if_vcam_missing && should_prompt_vcam_setup() && !camcraft_vcam_present {
         let _ = evt_tx.send(BackendEvent::PromptVirtualCameraSetup);
     }
 
-    let vmic_present = ensure_camcraft_virtual_mic().unwrap_or(false);
+    let vmic_present = ensure_virtual_mic().unwrap_or(false);
     if vmic_present && active_vmic.as_ref().map_or(true, |m| !m.is_active()) {
-        if let Ok(mic) = LinuxPulseVirtualMic::try_start() {
+        if let Ok(mic) = try_start_virtual_mic() {
             if mic.is_active() {
                 let _ = evt_tx.send(BackendEvent::Log(
                     lang.pick(
@@ -941,7 +940,7 @@ async fn refresh_system_devices(
                     )
                     .to_string(),
                 ));
-                *active_vmic = Some(Box::new(mic));
+                *active_vmic = Some(mic);
             }
         }
     }

@@ -1,6 +1,5 @@
 use crate::i18n::Lang;
-use crate::outputs::vcam_linux::DistroDetection;
-use crate::outputs::VirtualDeviceInfo;
+use crate::outputs::{DistroDetection, VirtualDeviceInfo};
 use crate::protocol::{CameraInfo, StreamSettings};
 use crate::transport::adb::AdbDevice;
 use crate::transport::mdns::WifiDevice;

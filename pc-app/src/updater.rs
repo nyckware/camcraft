@@ -1,13 +1,16 @@
 use crate::i18n::Lang;
-use crate::outputs::vcam_linux::{detect_linux_distro, DistroFamily};
+#[cfg(target_os = "linux")]
+use crate::outputs::{detect_platform_info, DistroFamily};
 use crate::tr;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::cmp::Ordering;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
+#[cfg(target_os = "linux")]
 use tokio::process::Command;
 
 pub const GITHUB_REPO: &str = "nyckware/camcraft";
@@ -87,18 +90,21 @@ async fn detect_install_method() -> UpdateInstallKind {
         Err(_) => return UpdateInstallKind::BrowserOnly,
     };
 
-    let exe_str = exe.to_string_lossy().to_string();
-    let in_system_bin = exe_str.starts_with("/usr/bin/") || exe_str.starts_with("/bin/");
+    #[cfg(target_os = "linux")]
+    {
+        let exe_str = exe.to_string_lossy().to_string();
+        let in_system_bin = exe_str.starts_with("/usr/bin/") || exe_str.starts_with("/bin/");
 
-    if in_system_bin {
-        if let Ok(out) = Command::new("rpm").args(["-qf", &exe_str]).output().await {
-            if out.status.success() {
-                return UpdateInstallKind::RpmPackage;
+        if in_system_bin {
+            if let Ok(out) = Command::new("rpm").args(["-qf", &exe_str]).output().await {
+                if out.status.success() {
+                    return UpdateInstallKind::RpmPackage;
+                }
             }
-        }
-        if let Ok(out) = Command::new("dpkg").args(["-S", &exe_str]).output().await {
-            if out.status.success() {
-                return UpdateInstallKind::DebPackage;
+            if let Ok(out) = Command::new("dpkg").args(["-S", &exe_str]).output().await {
+                if out.status.success() {
+                    return UpdateInstallKind::DebPackage;
+                }
             }
         }
     }
@@ -110,61 +116,88 @@ fn pick_best_asset<'a>(
     assets: &'a [GithubAsset],
     preferred: &UpdateInstallKind,
 ) -> (Option<&'a GithubAsset>, UpdateInstallKind) {
-    let arch_rpm = std::env::consts::ARCH; // x86_64, aarch64
-    let arch_deb = match arch_rpm {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        other => other,
-    };
-
-    let rpm_asset = assets
-        .iter()
-        .find(|a| a.name.ends_with(".rpm") && a.name.contains(arch_rpm));
-    let deb_asset = assets
-        .iter()
-        .find(|a| a.name.ends_with(".deb") && a.name.contains(arch_deb));
-    let bin_asset = assets.iter().find(|a| {
-        a.name.starts_with("camcraft-pc-")
-            && a.name.contains("linux")
-            && a.name.contains(arch_rpm)
-            && !a.name.ends_with(".rpm")
-            && !a.name.ends_with(".deb")
-    });
-
-    match preferred {
-        UpdateInstallKind::RpmPackage => {
-            if let Some(a) = rpm_asset {
-                return (Some(a), UpdateInstallKind::RpmPackage);
-            }
-        }
-        UpdateInstallKind::DebPackage => {
-            if let Some(a) = deb_asset {
-                return (Some(a), UpdateInstallKind::DebPackage);
-            }
-        }
-        UpdateInstallKind::StandaloneBinary(exe_path) => {
-            if let Some(a) = bin_asset {
+    #[cfg(target_os = "windows")]
+    {
+        let arch = std::env::consts::ARCH; // x86_64, aarch64
+        let win_exe = assets.iter().find(|a| {
+            let name = a.name.to_lowercase();
+            name.starts_with("camcraft-pc-")
+                && name.contains("windows")
+                && name.contains(arch)
+                && name.ends_with(".exe")
+        });
+        if let UpdateInstallKind::StandaloneBinary(exe_path) = preferred {
+            if let Some(a) = win_exe {
                 return (Some(a), UpdateInstallKind::StandaloneBinary(exe_path.clone()));
             }
-            // Respaldo: si el release solo subió .rpm/.deb, ofrecer el paquete de la distro
-            match detect_linux_distro().family {
-                DistroFamily::Fedora | DistroFamily::OpenSuse => {
-                    if let Some(a) = rpm_asset {
-                        return (Some(a), UpdateInstallKind::RpmPackage);
-                    }
-                }
-                DistroFamily::DebianUbuntu => {
-                    if let Some(a) = deb_asset {
-                        return (Some(a), UpdateInstallKind::DebPackage);
-                    }
-                }
-                _ => {}
-            }
         }
-        UpdateInstallKind::BrowserOnly => {}
+        return (None, UpdateInstallKind::BrowserOnly);
     }
 
-    (None, UpdateInstallKind::BrowserOnly)
+    #[cfg(target_os = "linux")]
+    {
+        let arch_rpm = std::env::consts::ARCH; // x86_64, aarch64
+        let arch_deb = match arch_rpm {
+            "x86_64" => "amd64",
+            "aarch64" => "arm64",
+            other => other,
+        };
+
+        let rpm_asset = assets
+            .iter()
+            .find(|a| a.name.ends_with(".rpm") && a.name.contains(arch_rpm));
+        let deb_asset = assets
+            .iter()
+            .find(|a| a.name.ends_with(".deb") && a.name.contains(arch_deb));
+        let bin_asset = assets.iter().find(|a| {
+            a.name.starts_with("camcraft-pc-")
+                && a.name.contains("linux")
+                && a.name.contains(arch_rpm)
+                && !a.name.ends_with(".rpm")
+                && !a.name.ends_with(".deb")
+        });
+
+        match preferred {
+            UpdateInstallKind::RpmPackage => {
+                if let Some(a) = rpm_asset {
+                    return (Some(a), UpdateInstallKind::RpmPackage);
+                }
+            }
+            UpdateInstallKind::DebPackage => {
+                if let Some(a) = deb_asset {
+                    return (Some(a), UpdateInstallKind::DebPackage);
+                }
+            }
+            UpdateInstallKind::StandaloneBinary(exe_path) => {
+                if let Some(a) = bin_asset {
+                    return (Some(a), UpdateInstallKind::StandaloneBinary(exe_path.clone()));
+                }
+                // Respaldo: si el release solo subió .rpm/.deb, ofrecer el paquete de la distro
+                match detect_platform_info().family {
+                    DistroFamily::Fedora | DistroFamily::OpenSuse => {
+                        if let Some(a) = rpm_asset {
+                            return (Some(a), UpdateInstallKind::RpmPackage);
+                        }
+                    }
+                    DistroFamily::DebianUbuntu => {
+                        if let Some(a) = deb_asset {
+                            return (Some(a), UpdateInstallKind::DebPackage);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            UpdateInstallKind::BrowserOnly => {}
+        }
+
+        (None, UpdateInstallKind::BrowserOnly)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (assets, preferred);
+        (None, UpdateInstallKind::BrowserOnly)
+    }
 }
 
 fn build_http_client() -> Result<reqwest::Client> {
@@ -369,9 +402,10 @@ where
     Ok(result_msg)
 }
 
+#[cfg(target_os = "linux")]
 async fn install_rpm_with_pkexec(rpm_path: &Path, lang: Lang) -> Result<()> {
     let path_str = rpm_path.to_string_lossy().to_string();
-    let distro = detect_linux_distro().family;
+    let distro = detect_platform_info().family;
     let output = match distro {
         DistroFamily::Fedora => {
             Command::new("pkexec")
@@ -409,6 +443,12 @@ async fn install_rpm_with_pkexec(rpm_path: &Path, lang: Lang) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
+async fn install_rpm_with_pkexec(_rpm_path: &Path, _lang: Lang) -> Result<()> {
+    bail!("RPM installation is only supported on Linux")
+}
+
+#[cfg(target_os = "linux")]
 async fn install_deb_with_pkexec(deb_path: &Path, lang: Lang) -> Result<()> {
     let path_str = deb_path.to_string_lossy().to_string();
     let output = Command::new("pkexec")
@@ -432,16 +472,33 @@ async fn install_deb_with_pkexec(deb_path: &Path, lang: Lang) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
+async fn install_deb_with_pkexec(_deb_path: &Path, _lang: Lang) -> Result<()> {
+    bail!("DEB installation is only supported on Linux")
+}
+
 fn replace_standalone_binary(downloaded: &Path, target_exe: &Path, lang: Lang) -> Result<()> {
     let staged = target_exe.with_extension("new");
     fs::copy(downloaded, &staged).context(lang.pick(
         "No se pudo escribir el nuevo binario junto al ejecutable actual (verifica permisos)",
         "Could not write the new binary next to the current executable (check permissions)",
     ))?;
-    let mut perms = fs::metadata(&staged)?.permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&staged, perms)?;
-    // En Linux, renombrar sobre un binario en ejecución es atómico y seguro
+    #[cfg(unix)]
+    {
+        let mut perms = fs::metadata(&staged)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&staged, perms)?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // En Windows no se puede sobrescribir un .exe en ejecución, pero sí renombrarlo
+        let old_exe = target_exe.with_extension("old");
+        let _ = fs::remove_file(&old_exe);
+        fs::rename(target_exe, &old_exe).context(lang.pick(
+            "No se pudo apartar el ejecutable actual en Windows",
+            "Could not move the running Windows executable aside",
+        ))?;
+    }
     fs::rename(&staged, target_exe).context(lang.pick(
         "No se pudo reemplazar el ejecutable actual",
         "Could not replace the current executable",
@@ -451,7 +508,16 @@ fn replace_standalone_binary(downloaded: &Path, target_exe: &Path, lang: Lang) -
 }
 
 pub fn open_url_in_browser(url: &str) {
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
 }
 
 /// Relanza el binario actual y solicita cerrar la instancia actual.

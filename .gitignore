@@ -20,6 +20,7 @@
 /scripts/build-deb.sh
 /scripts/build-rpm.sh
 /scripts/build-apk.sh
+/scripts/build-windows.sh
 
 # Claves y secretos: nunca deben subirse
 /github
