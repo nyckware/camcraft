@@ -1,0 +1,955 @@
+package com.camcraft
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Matrix
+import android.graphics.RectF
+import android.graphics.SurfaceTexture
+import android.hardware.display.DisplayManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Surface
+import android.view.TextureView
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import com.camcraft.protocol.CamCraftProtocol
+import com.camcraft.protocol.CameraDescriptor
+import com.camcraft.protocol.StreamSettings
+import com.camcraft.service.CamCraftSession
+import com.camcraft.service.StreamingForegroundService
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.util.Locale
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+class MainActivity : ComponentActivity() {
+
+    companion object {
+        const val ACTION_AUTO_START = "com.camcraft.action.AUTO_START"
+        const val EXTRA_AUTO_START = "auto_start"
+    }
+
+    private val _pendingAutoPermissionPrompt = MutableStateFlow(false)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
+
+        CamCraftSession.ensureInitialized(applicationContext)
+        handleAutoStartIntent(intent)
+
+        setContent {
+            val autoPrompt by _pendingAutoPermissionPrompt.collectAsState()
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                CamCraftFullScreenHud(
+                    autoTriggerPermissionRequest = autoPrompt,
+                    onAutoTriggerConsumed = { _pendingAutoPermissionPrompt.value = false },
+                    onStartService = { startCamCraftService() },
+                    onStopService = { stopCamCraftService() },
+                    hasCameraPermission = { hasCameraPerm() },
+                    hasRequiredPermissions = { checkCamCraftPermissions() }
+                )
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (hasCameraPerm()) {
+            CamCraftSession.refreshCameras()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleAutoStartIntent(intent)
+    }
+
+    private fun handleAutoStartIntent(incoming: Intent?) {
+        val shouldAutoStart = incoming?.action == ACTION_AUTO_START ||
+            incoming?.getBooleanExtra(EXTRA_AUTO_START, false) == true
+        if (!shouldAutoStart) return
+
+        if (checkCamCraftPermissions()) {
+            startCamCraftService()
+        } else {
+            _pendingAutoPermissionPrompt.value = true
+        }
+    }
+
+    private fun hasCameraPerm(): Boolean {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun checkCamCraftPermissions(): Boolean {
+        val micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        return hasCameraPerm() && micOk
+    }
+
+    private fun startCamCraftService() {
+        val intent = Intent(this, StreamingForegroundService::class.java).apply {
+            action = StreamingForegroundService.ACTION_START
+        }
+        startForegroundService(intent)
+    }
+
+    private fun stopCamCraftService() {
+        val intent = Intent(this, StreamingForegroundService::class.java).apply {
+            action = StreamingForegroundService.ACTION_STOP
+        }
+        startService(intent)
+    }
+}
+
+private enum class PendingPermissionGoal {
+    NONE,
+    START_SERVER,
+    INITIAL_PREVIEW
+}
+
+private val HudGlassBg = Color(0x73000000)       // Negro translúcido (~45%)
+private val HudGlassActiveBg = Color(0x991E88E5) // Azul translúcido para estado activo
+private val HudBorderColor = Color(0x40FFFFFF)   // Borde sutil blanco (~25%)
+private val SidebarGlassBg = Color(0xE0101318)   // Fondo oscuro translúcido del sidebar (~88%)
+
+@Composable
+private fun CamCraftFullScreenHud(
+    autoTriggerPermissionRequest: Boolean,
+    onAutoTriggerConsumed: () -> Unit,
+    onStartService: () -> Unit,
+    onStopService: () -> Unit,
+    hasCameraPermission: () -> Boolean,
+    hasRequiredPermissions: () -> Boolean
+) {
+    val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val isRunning by StreamingForegroundService.isRunning.collectAsState()
+    val connectedPeer by StreamingForegroundService.connectedPeer.collectAsState()
+    val previewEnabled by CamCraftSession.previewEnabled.collectAsState()
+    val cameras by CamCraftSession.availableCameras.collectAsState()
+    val settings by CamCraftSession.settings.collectAsState()
+
+    var sidebarOpen by remember { mutableStateOf(false) }
+    var localIp by remember { mutableStateOf(findLocalIpv4Address()) }
+    var permissionDeniedMsg by remember { mutableStateOf<String?>(null) }
+    var pendingGoal by remember { mutableStateOf(PendingPermissionGoal.NONE) }
+    var cameraPermGranted by remember { mutableStateOf(hasCameraPermission()) }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        val camOk = result[Manifest.permission.CAMERA] == true || hasCameraPermission()
+        val micOk = result[Manifest.permission.RECORD_AUDIO] == true || hasRequiredPermissions()
+        cameraPermGranted = camOk
+        CamCraftSession.refreshCameras()
+
+        when (pendingGoal) {
+            PendingPermissionGoal.START_SERVER -> {
+                if (camOk && micOk) {
+                    permissionDeniedMsg = null
+                    onStartService()
+                } else {
+                    permissionDeniedMsg = "Permisos de cámara y micrófono requeridos."
+                }
+            }
+            else -> {
+                if (camOk) {
+                    permissionDeniedMsg = null
+                    CamCraftSession.setPreviewEnabled(context, true)
+                } else {
+                    permissionDeniedMsg = "Concede permiso de cámara para ver el visor."
+                }
+            }
+        }
+        pendingGoal = PendingPermissionGoal.NONE
+    }
+
+    fun requestPermissions(goal: PendingPermissionGoal) {
+        pendingGoal = goal
+        val perms = mutableListOf(
+            Manifest.permission.CAMERA,
+            Manifest.permission.RECORD_AUDIO
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        permissionLauncher.launch(perms.toTypedArray())
+    }
+
+    // Al abrir la app por primera vez, pedir permiso de cámara si falta para mostrar pantalla completa
+    LaunchedEffect(Unit) {
+        if (!cameraPermGranted) {
+            requestPermissions(PendingPermissionGoal.INITIAL_PREVIEW)
+        }
+    }
+
+    LaunchedEffect(autoTriggerPermissionRequest) {
+        if (autoTriggerPermissionRequest) {
+            onAutoTriggerConsumed()
+            requestPermissions(PendingPermissionGoal.START_SERVER)
+        }
+    }
+
+    val activeCamera = cameras.firstOrNull { it.id == settings.cameraId }
+    val hasFlash = activeCamera?.hasFlash ?: true
+    val maxZoom = (activeCamera?.maxZoom ?: 8.0f).coerceAtLeast(1.0f)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+    ) {
+        // ==================== CAPA 0: CÁMARA A PANTALLA COMPLETA ====================
+        if (previewEnabled && cameraPermGranted) {
+            FullScreenCameraViewfinder(
+                settings = settings,
+                orientationKey = configuration.orientation,
+                onTapFocus = { CamCraftSession.triggerAutofocus() }
+            )
+        } else {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = if (!cameraPermGranted) {
+                            "Permiso de cámara pendiente"
+                        } else {
+                            "Visor en pausa (ahorro de pantalla)"
+                        },
+                        color = Color.LightGray,
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    if (!cameraPermGranted) {
+                        OutlinedButton(
+                            onClick = { requestPermissions(PendingPermissionGoal.INITIAL_PREVIEW) }
+                        ) {
+                            Text("Conceder permiso")
+                        }
+                    }
+                }
+            }
+        }
+
+        // ==================== CAPA 1: HUD FLOTANTE EN LOS MARCOS ====================
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .systemBarsPadding()
+                .padding(12.dp)
+        ) {
+            // --- MARCO SUPERIOR: Estado/IP (Izquierda) + Iniciar y Sidebar (Derecha) ---
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Píldora translúcida de estado e IP
+                Surface(
+                    color = HudGlassBg,
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, HudBorderColor)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val dotColor = when {
+                            !isRunning -> Color.Gray
+                            connectedPeer != null -> Color(0xFF00E676)
+                            else -> Color(0xFFFFD54F)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(9.dp)
+                                .background(dotColor, CircleShape)
+                        )
+                        val label = when {
+                            !isRunning -> "Detenido • $localIp:${CamCraftProtocol.DEFAULT_PORT}"
+                            connectedPeer != null -> "PC ($connectedPeer)"
+                            else -> "$localIp:${CamCraftProtocol.DEFAULT_PORT}"
+                        }
+                        Text(
+                            text = label,
+                            color = Color.White,
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                }
+
+                // Botones translúcidos superiores derechos: Iniciar/Detener y Abrir Sidebar
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HudFrameButton(
+                        text = if (isRunning) "Detener" else "Iniciar",
+                        active = isRunning,
+                        activeColor = Color(0xAA2E7D32),
+                        onClick = {
+                            localIp = findLocalIpv4Address()
+                            if (!isRunning) {
+                                if (hasRequiredPermissions()) {
+                                    onStartService()
+                                } else {
+                                    requestPermissions(PendingPermissionGoal.START_SERVER)
+                                }
+                            } else {
+                                onStopService()
+                            }
+                        }
+                    )
+
+                    HudFrameButton(
+                        text = if (sidebarOpen) "Cerrar ✕" else "Ajustes ☰",
+                        active = sidebarOpen,
+                        onClick = { sidebarOpen = !sidebarOpen }
+                    )
+                }
+            }
+
+            // --- MARCO LATERAL IZQUIERDO: Visor, Micrófono y Modo AF ---
+            Column(
+                modifier = Modifier.align(Alignment.CenterStart),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                HudFrameButton(
+                    text = if (previewEnabled) "Visor ON" else "Visor OFF",
+                    active = previewEnabled,
+                    onClick = {
+                        if (!previewEnabled && !hasCameraPermission()) {
+                            requestPermissions(PendingPermissionGoal.INITIAL_PREVIEW)
+                        } else {
+                            CamCraftSession.setPreviewEnabled(context, !previewEnabled)
+                        }
+                    }
+                )
+
+                HudFrameButton(
+                    text = if (settings.audioEnabled) "Mic ON" else "Mic OFF",
+                    active = settings.audioEnabled,
+                    onClick = {
+                        CamCraftSession.updateSettingsFromPhone(
+                            context,
+                            settings.copy(audioEnabled = !settings.audioEnabled)
+                        )
+                    }
+                )
+
+                HudFrameButton(
+                    text = if (settings.autoFocus) "AF Auto" else "AF Fijo",
+                    active = settings.autoFocus,
+                    onClick = {
+                        CamCraftSession.updateSettingsFromPhone(
+                            context,
+                            settings.copy(autoFocus = !settings.autoFocus)
+                        )
+                    }
+                )
+            }
+
+            // Mensaje de aviso si faltan permisos
+            permissionDeniedMsg?.let { msg ->
+                Surface(
+                    color = Color(0xCC8E0000),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 48.dp)
+                ) {
+                    Text(
+                        text = msg,
+                        color = Color.White,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+            }
+
+            // --- MARCO INFERIOR: Presets rápidos de Zoom + Linterna, Enfocar y Cambiar Lente ---
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                // Píldoras rápidas de Zoom flotantes (1x / 2x / 4x según soporte del lente)
+                if (maxZoom > 1.05f) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val presets = buildList {
+                            add(1.0f)
+                            if (maxZoom >= 2.0f) add(2.0f)
+                            if (maxZoom >= 4.0f) add(4.0f)
+                        }
+                        for (zp in presets) {
+                            val isSelected = kotlin.math.abs(settings.zoom - zp) < 0.15f
+                            HudFrameButton(
+                                text = String.format(Locale.US, "%.0fx", zp),
+                                active = isSelected,
+                                onClick = {
+                                    CamCraftSession.updateSettingsFromPhone(
+                                        context,
+                                        settings.copy(zoom = zp)
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    HudFrameButton(
+                        text = if (settings.torch && hasFlash) "Linterna ON" else "Linterna",
+                        active = settings.torch && hasFlash,
+                        enabled = hasFlash,
+                        onClick = {
+                            CamCraftSession.updateSettingsFromPhone(
+                                context,
+                                settings.copy(torch = !settings.torch)
+                            )
+                        }
+                    )
+
+                    HudFrameButton(
+                        text = "Enfocar • ${settings.width}x${settings.height}",
+                        active = false,
+                        onClick = { CamCraftSession.triggerAutofocus() }
+                    )
+
+                    HudFrameButton(
+                        text = if (activeCamera?.facing == "front") "Frontal ↻" else "Trasera ↻",
+                        active = false,
+                        enabled = cameras.size >= 2,
+                        onClick = { CamCraftSession.switchNextCameraFromPhone(context) }
+                    )
+                }
+            }
+        }
+
+        // ==================== CAPA 2: SIDEBAR DESLIZABLE DE AJUSTES COMPLEJOS ====================
+        AnimatedVisibility(
+            visible = sidebarOpen,
+            enter = fadeIn(),
+            exit = fadeOut()
+        ) {
+            // Toque fuera del sidebar para cerrarlo
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x44000000))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { sidebarOpen = false }
+            )
+        }
+
+        AnimatedVisibility(
+            visible = sidebarOpen,
+            modifier = Modifier.align(Alignment.CenterEnd),
+            enter = slideInHorizontally(initialOffsetX = { it }),
+            exit = slideOutHorizontally(targetOffsetX = { it })
+        ) {
+            AdvancedSettingsSidebar(
+                cameras = cameras,
+                settings = settings,
+                localIp = localIp,
+                onRefreshIp = { localIp = findLocalIpv4Address() },
+                onClose = { sidebarOpen = false },
+                onUpdate = { updated ->
+                    CamCraftSession.updateSettingsFromPhone(context, updated)
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun HudFrameButton(
+    text: String,
+    active: Boolean,
+    enabled: Boolean = true,
+    activeColor: Color = HudGlassActiveBg,
+    onClick: () -> Unit
+) {
+    val bg = when {
+        !enabled -> Color(0x40000000)
+        active -> activeColor
+        else -> HudGlassBg
+    }
+    val textColor = if (enabled) Color.White else Color(0x77FFFFFF)
+
+    Surface(
+        color = bg,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, HudBorderColor),
+        modifier = Modifier.clickable(enabled = enabled, onClick = onClick)
+    ) {
+        Text(
+            text = text,
+            color = textColor,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+            modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp)
+        )
+    }
+}
+
+@Composable
+private fun FullScreenCameraViewfinder(
+    settings: StreamSettings,
+    orientationKey: Int,
+    onTapFocus: () -> Unit
+) {
+    val context = LocalContext.current
+    var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
+
+    // Recalcular matriz Center-Crop y rotación cada vez que cambie orientación o resolución
+    LaunchedEffect(settings.width, settings.height, settings.cameraId, orientationKey) {
+        textureViewRef?.let { tv ->
+            if (tv.width > 0 && tv.height > 0) {
+                applyFullScreenTransform(tv, tv.width, tv.height, settings.width, settings.height)
+            }
+        }
+    }
+
+    // Escuchar también giros directos de 180° (ej. ROTATION_90 <-> ROTATION_270) donde el tamaño no cambia
+    DisposableEffect(context, settings.width, settings.height) {
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                textureViewRef?.let { tv ->
+                    if (tv.width > 0 && tv.height > 0) {
+                        applyFullScreenTransform(
+                            tv,
+                            tv.width,
+                            tv.height,
+                            settings.width,
+                            settings.height
+                        )
+                    }
+                }
+            }
+        }
+        dm.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+        onDispose {
+            dm.unregisterDisplayListener(listener)
+            CamCraftSession.attachPreviewSurfaceTexture(context, null)
+        }
+    }
+
+    AndroidView(
+        modifier = Modifier
+            .fillMaxSize()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) { onTapFocus() },
+        factory = { ctx ->
+            TextureView(ctx).apply {
+                textureViewRef = this
+                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                    override fun onSurfaceTextureAvailable(
+                        surface: SurfaceTexture,
+                        width: Int,
+                        height: Int
+                    ) {
+                        applyFullScreenTransform(
+                            this@apply,
+                            width,
+                            height,
+                            settings.width,
+                            settings.height
+                        )
+                        CamCraftSession.attachPreviewSurfaceTexture(ctx, surface)
+                    }
+
+                    override fun onSurfaceTextureSizeChanged(
+                        surface: SurfaceTexture,
+                        width: Int,
+                        height: Int
+                    ) {
+                        applyFullScreenTransform(
+                            this@apply,
+                            width,
+                            height,
+                            settings.width,
+                            settings.height
+                        )
+                    }
+
+                    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                        CamCraftSession.attachPreviewSurfaceTexture(ctx, null)
+                        return true
+                    }
+
+                    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                }
+                surfaceTexture?.let { existing ->
+                    if (width > 0 && height > 0) {
+                        applyFullScreenTransform(this, width, height, settings.width, settings.height)
+                    }
+                    CamCraftSession.attachPreviewSurfaceTexture(ctx, existing)
+                }
+            }
+        },
+        update = { tv ->
+            textureViewRef = tv
+            if (tv.width > 0 && tv.height > 0) {
+                applyFullScreenTransform(tv, tv.width, tv.height, settings.width, settings.height)
+            }
+        }
+    )
+}
+
+/**
+ * Calcula la matriz exacta para que `TextureView` llene toda la pantalla (Center-Crop sin deformar)
+ * y corrija el giro físico de la pantalla (`ROTATION_0`, `90`, `180`, `270`).
+ */
+private fun applyFullScreenTransform(
+    textureView: TextureView,
+    viewWidth: Int,
+    viewHeight: Int,
+    streamWidth: Int,
+    streamHeight: Int
+) {
+    if (viewWidth <= 0 || viewHeight <= 0) return
+
+    val rotation = textureView.display?.rotation ?: Surface.ROTATION_0
+
+    val bufferShort = min(streamWidth, streamHeight).coerceAtLeast(1).toFloat()
+    val bufferLong = max(streamWidth, streamHeight).coerceAtLeast(1).toFloat()
+    val vw = viewWidth.toFloat()
+    val vh = viewHeight.toFloat()
+    val centerX = vw / 2f
+    val centerY = vh / 2f
+
+    val matrix = Matrix()
+    if (rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270) {
+        val viewRect = RectF(0f, 0f, vw, vh)
+        val bufferRect = RectF(0f, 0f, bufferShort, bufferLong)
+        bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY())
+        matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL)
+
+        val scale = max(vh / bufferShort, vw / bufferLong)
+        matrix.postScale(scale, scale, centerX, centerY)
+        matrix.postRotate((90 * (rotation - 2)).toFloat(), centerX, centerY)
+    } else {
+        val curScaleX = vw / bufferShort
+        val curScaleY = vh / bufferLong
+        val targetScale = max(curScaleX, curScaleY)
+        matrix.setScale(targetScale / curScaleX, targetScale / curScaleY, centerX, centerY)
+        if (rotation == Surface.ROTATION_180) {
+            matrix.postRotate(180f, centerX, centerY)
+        }
+    }
+
+    textureView.setTransform(matrix)
+}
+
+@Composable
+private fun AdvancedSettingsSidebar(
+    cameras: List<CameraDescriptor>,
+    settings: StreamSettings,
+    localIp: String,
+    onRefreshIp: () -> Unit,
+    onClose: () -> Unit,
+    onUpdate: (StreamSettings) -> Unit
+) {
+    val activeCamera = cameras.firstOrNull { it.id == settings.cameraId }
+    val maxZoom = (activeCamera?.maxZoom ?: 8.0f).coerceAtLeast(1.0f)
+
+    Surface(
+        color = SidebarGlassBg,
+        border = BorderStroke(1.dp, HudBorderColor),
+        modifier = Modifier
+            .fillMaxHeight()
+            .width(310.dp)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) { /* consumir toques dentro del sidebar */ }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .systemBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Ajustes Avanzados",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White
+                )
+                TextButton(onClick = onClose) {
+                    Text("Ocultar ✕")
+                }
+            }
+
+            HorizontalDivider(color = HudBorderColor)
+
+            // 1. Selector completo de lentes
+            Text("Cámara / Lente:", style = MaterialTheme.typography.labelLarge, color = Color.LightGray)
+            val lensList = cameras.ifEmpty {
+                listOf(
+                    CameraDescriptor("0", "Trasera (0)", "back", 8f, true, emptyList()),
+                    CameraDescriptor("1", "Frontal (1)", "front", 4f, false, emptyList())
+                )
+            }
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                for (cam in lensList) {
+                    FilterChip(
+                        selected = settings.cameraId == cam.id,
+                        onClick = { onUpdate(settings.copy(cameraId = cam.id)) },
+                        label = { Text(cam.name) }
+                    )
+                }
+            }
+
+            // 2. Resolución
+            Text("Resolución:", style = MaterialTheme.typography.labelLarge, color = Color.LightGray)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for ((w, h, label) in listOf(
+                    Triple(1920, 1080, "1080p"),
+                    Triple(1280, 720, "720p"),
+                    Triple(640, 480, "480p")
+                )) {
+                    FilterChip(
+                        selected = settings.width == w && settings.height == h,
+                        onClick = { onUpdate(settings.copy(width = w, height = h)) },
+                        label = { Text(label) }
+                    )
+                }
+            }
+
+            // 3. FPS
+            Text("Cuadros por segundo (FPS):", style = MaterialTheme.typography.labelLarge, color = Color.LightGray)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (fps in listOf(24, 30, 60)) {
+                    FilterChip(
+                        selected = settings.fps == fps,
+                        onClick = { onUpdate(settings.copy(fps = fps)) },
+                        label = { Text("$fps") }
+                    )
+                }
+            }
+
+            // 4. Bitrate
+            Text(
+                text = "Bitrate: ${settings.bitrateKbps} kbps",
+                style = MaterialTheme.typography.labelLarge,
+                color = Color.LightGray
+            )
+            Slider(
+                value = settings.bitrateKbps.toFloat().coerceIn(1000f, 16000f),
+                onValueChange = { kbps ->
+                    val stepped = ((kbps / 500f).roundToInt() * 500).coerceIn(1000, 16000)
+                    if (stepped != settings.bitrateKbps) {
+                        onUpdate(settings.copy(bitrateKbps = stepped))
+                    }
+                },
+                valueRange = 1000f..16000f
+            )
+
+            HorizontalDivider(color = HudBorderColor)
+
+            // 5. Zoom fino
+            if (maxZoom > 1.0f) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = String.format(Locale.US, "Zoom fino: %.2fx", settings.zoom),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Color.LightGray
+                    )
+                    if (settings.zoom > 1.05f) {
+                        TextButton(onClick = { onUpdate(settings.copy(zoom = 1.0f)) }) {
+                            Text("1.0x")
+                        }
+                    }
+                }
+                Slider(
+                    value = settings.zoom.coerceIn(1.0f, maxZoom),
+                    onValueChange = { z -> onUpdate(settings.copy(zoom = z)) },
+                    valueRange = 1.0f..maxZoom
+                )
+            }
+
+            // 6. Exposición EV
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Exposición (EV): ${settings.exposureEv}",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = Color.LightGray
+                )
+                if (settings.exposureEv != 0) {
+                    TextButton(onClick = { onUpdate(settings.copy(exposureEv = 0)) }) {
+                        Text("0 EV")
+                    }
+                }
+            }
+            Slider(
+                value = settings.exposureEv.toFloat().coerceIn(-4f, 4f),
+                onValueChange = { ev -> onUpdate(settings.copy(exposureEv = ev.roundToInt())) },
+                valueRange = -4f..4f,
+                steps = 7
+            )
+
+            HorizontalDivider(color = HudBorderColor)
+
+            // 7. Salida en PC (Rotación y Espejo)
+            Text("Rotación enviada a PC:", style = MaterialTheme.typography.labelLarge, color = Color.LightGray)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (deg in listOf(0, 90, 180, 270)) {
+                    FilterChip(
+                        selected = settings.rotationDeg == deg,
+                        onClick = { onUpdate(settings.copy(rotationDeg = deg)) },
+                        label = { Text("$deg°") }
+                    )
+                }
+            }
+
+            SidebarSwitchRow(
+                title = "Espejo Horizontal (PC)",
+                checked = settings.mirrorHorizontal,
+                onCheckedChange = { onUpdate(settings.copy(mirrorHorizontal = it)) }
+            )
+            SidebarSwitchRow(
+                title = "Espejo Vertical (PC)",
+                checked = settings.mirrorVertical,
+                onCheckedChange = { onUpdate(settings.copy(mirrorVertical = it)) }
+            )
+
+            HorizontalDivider(color = HudBorderColor)
+
+            // 8. Información de red
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text("Red Wi-Fi:", style = MaterialTheme.typography.labelMedium, color = Color.Gray)
+                    Text(
+                        text = "$localIp:${CamCraftProtocol.DEFAULT_PORT}",
+                        fontFamily = FontFamily.Monospace,
+                        color = Color.White
+                    )
+                }
+                TextButton(onClick = onRefreshIp) {
+                    Text("Actualizar")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SidebarSwitchRow(
+    title: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(text = title, color = Color.White, modifier = Modifier.weight(1f))
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+private fun findLocalIpv4Address(): String {
+    return try {
+        val interfaces = NetworkInterface.getNetworkInterfaces() ?: return "Sin red Wi-Fi"
+        for (iface in interfaces) {
+            if (!iface.isUp || iface.isLoopback) continue
+            for (addr in iface.inetAddresses) {
+                if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                    return addr.hostAddress ?: continue
+                }
+            }
+        }
+        "Sin red Wi-Fi"
+    } catch (_: Exception) {
+        "Sin red Wi-Fi"
+    }
+}
