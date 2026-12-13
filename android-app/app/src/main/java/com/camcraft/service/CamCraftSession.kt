@@ -3,6 +3,7 @@ package com.camcraft.service
 import android.content.Context
 import android.graphics.SurfaceTexture
 import com.camcraft.capture.CameraController
+import com.camcraft.i18n.AppLang
 import com.camcraft.network.CamCraftServer
 import com.camcraft.protocol.CameraDescriptor
 import com.camcraft.protocol.StreamSettings
@@ -11,12 +12,13 @@ import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Coordinador compartido entre `MainActivity` y `StreamingForegroundService`.
- * Mantiene el estado sincronizado bidireccionalmente (Móvil <-> PC) y permite activar/desactivar
- * la vista previa local en pantalla sin interrumpir la codificación H.264.
+ * Mantiene el estado sincronizado bidireccionalmente (Móvil <-> PC), persiste la configuración
+ * local en SharedPreferences y permite activar/desactivar el visor sin cortar H.264.
  */
 object CamCraftSession {
 
     private var appContext: Context? = null
+    private var prefsLoaded = false
     private var cameraController: CameraController? = null
     private var server: CamCraftServer? = null
 
@@ -38,10 +40,19 @@ object CamCraftSession {
     private val _previewEnabled = MutableStateFlow(true)
     val previewEnabled = _previewEnabled.asStateFlow()
 
+    private val _language = MutableStateFlow(AppLang.detectSystem())
+    val language = _language.asStateFlow()
+
     @Synchronized
     fun ensureInitialized(context: Context): CameraController {
         val ctx = context.applicationContext
         appContext = ctx
+        if (!prefsLoaded) {
+            _language.value = CamCraftPreferences.loadLanguage(ctx)
+            _previewEnabled.value = CamCraftPreferences.loadPreviewEnabled(ctx)
+            _settings.value = CamCraftPreferences.loadSettings(ctx)
+            prefsLoaded = true
+        }
         var ctrl = cameraController
         if (ctrl == null) {
             ctrl = CameraController(ctx) { payload, flags, ptsUs ->
@@ -51,6 +62,12 @@ object CamCraftSession {
         }
         refreshCameras()
         return ctrl
+    }
+
+    fun setLanguage(context: Context, lang: AppLang) {
+        ensureInitialized(context)
+        _language.value = lang
+        CamCraftPreferences.saveLanguage(context, lang)
     }
 
     fun refreshCameras() {
@@ -104,6 +121,7 @@ object CamCraftSession {
     fun setPreviewEnabled(context: Context, enabled: Boolean) {
         ensureInitialized(context)
         _previewEnabled.value = enabled
+        CamCraftPreferences.savePreviewEnabled(context, enabled)
         if (!enabled) {
             cameraController?.setPreviewSurfaceTexture(null)
             if (!_isServerRunning.value) {
@@ -114,7 +132,11 @@ object CamCraftSession {
     }
 
     fun attachPreviewSurfaceTexture(context: Context, surfaceTexture: SurfaceTexture?) {
-        if (surfaceTexture != null && !_previewEnabled.value) return
+        if (surfaceTexture == null) {
+            cameraController?.setPreviewSurfaceTexture(null)
+            return
+        }
+        if (!_previewEnabled.value) return
         val ctrl = ensureInitialized(context)
         ctrl.applySettings(_settings.value, enableStreamingIfrequested = false)
         ctrl.setPreviewSurfaceTexture(surfaceTexture)
@@ -122,7 +144,6 @@ object CamCraftSession {
 
     fun updateSettingsFromPhone(context: Context, newSettings: StreamSettings) {
         val ctrl = ensureInitialized(context)
-        // Si se cambia de cámara y la nueva no tiene flash, apagar linterna automáticamente
         val camHasFlash = _availableCameras.value
             .firstOrNull { it.id == newSettings.cameraId }
             ?.hasFlash ?: true
@@ -140,6 +161,7 @@ object CamCraftSession {
         }
 
         _settings.value = sanitized
+        CamCraftPreferences.saveSettings(context, sanitized)
         server?.setAudioEnabled(sanitized.audioEnabled)
         ctrl.applySettings(sanitized, enableStreamingIfrequested = false)
         server?.sendSettingsToPc(sanitized)
@@ -166,6 +188,7 @@ object CamCraftSession {
             _settings.value
         } else {
             _settings.value = pcSettings
+            appContext?.let { CamCraftPreferences.saveSettings(it, pcSettings) }
             pcSettings
         }
         cameraController?.applySettings(effective, enableStreamingIfrequested = true)

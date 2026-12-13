@@ -1,21 +1,29 @@
+use crate::config::{self, AppConfig};
+use crate::i18n::Lang;
 use crate::outputs::vcam_linux::DistroDetection;
 use crate::outputs::VirtualDeviceInfo;
-use crate::protocol::{CameraInfo, StreamSettings, DEFAULT_PORT};
+use crate::protocol::{CameraInfo, StreamSettings};
 use crate::state::{
     BackendEvent, ConnectionMode, ConnectionState, PreviewFrame, TelemetrySnapshot, UiCommand,
     VcamSetupMode,
 };
+use crate::tr;
 use crate::transport::adb::AdbDevice;
+use crate::updater::{self, AvailableUpdate, UpdateInstallKind, CURRENT_VERSION};
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 const MAX_LOG_LINES: usize = 200;
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
 
 pub struct CamCraftApp {
     cmd_tx: mpsc::UnboundedSender<UiCommand>,
     evt_rx: mpsc::UnboundedReceiver<BackendEvent>,
     frame_rx: std::sync::mpsc::Receiver<PreviewFrame>,
 
+    lang: Lang,
+    explicit_lang: Option<Lang>,
     mode: ConnectionMode,
     wifi_host: String,
     port: u16,
@@ -41,7 +49,20 @@ pub struct CamCraftApp {
     settings: StreamSettings,
     local_audio_gain: f32,
     local_audio_muted: bool,
+    check_updates_on_startup: bool,
+    show_event_log: bool,
     test_pattern: bool,
+
+    update_checking: bool,
+    available_update: Option<AvailableUpdate>,
+    show_update_modal: bool,
+    update_installing: bool,
+    update_progress: f32,
+    update_status_text: Option<String>,
+    update_installed_ready_restart: bool,
+    update_error: Option<String>,
+
+    dirty_since: Option<Instant>,
 
     telemetry: TelemetrySnapshot,
     preview_texture: Option<egui::TextureHandle>,
@@ -52,16 +73,18 @@ pub struct CamCraftApp {
 impl CamCraftApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
+        initial_config: AppConfig,
         cmd_tx: mpsc::UnboundedSender<UiCommand>,
         evt_rx: mpsc::UnboundedReceiver<BackendEvent>,
         frame_rx: std::sync::mpsc::Receiver<PreviewFrame>,
     ) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
 
+        let lang = initial_config.lang();
         let default_cameras = vec![
             CameraInfo {
                 id: "0".to_string(),
-                name: "Trasera Principal (0)".to_string(),
+                name: lang.pick("Trasera Principal (0)", "Main Rear (0)").to_string(),
                 facing: "back".to_string(),
                 max_zoom: 8.0,
                 has_flash: true,
@@ -73,7 +96,7 @@ impl CamCraftApp {
             },
             CameraInfo {
                 id: "1".to_string(),
-                name: "Frontal (1)".to_string(),
+                name: lang.pick("Frontal (1)", "Front (1)").to_string(),
                 facing: "front".to_string(),
                 max_zoom: 4.0,
                 has_flash: false,
@@ -83,18 +106,29 @@ impl CamCraftApp {
 
         let mut logs = VecDeque::new();
         logs.push_back(
-            "CamCraft iniciado. Listo para conectar por USB (con auto-inicio de app) o Wi-Fi."
-                .to_string(),
+            lang.pick(
+                "CamCraft iniciado. Listo para conectar por USB (con auto-inicio de app) o Wi-Fi.",
+                "CamCraft started. Ready to connect via USB (with app auto-launch) or Wi-Fi.",
+            )
+            .to_string(),
         );
+
+        let mode = if initial_config.use_wifi {
+            ConnectionMode::Wifi
+        } else {
+            ConnectionMode::UsbAdb
+        };
 
         Self {
             cmd_tx,
             evt_rx,
             frame_rx,
-            mode: ConnectionMode::UsbAdb,
-            wifi_host: "192.168.1.50".to_string(),
-            port: DEFAULT_PORT,
-            auto_launch_usb: true,
+            lang,
+            explicit_lang: initial_config.language,
+            mode,
+            wifi_host: initial_config.wifi_host,
+            port: initial_config.port,
+            auto_launch_usb: initial_config.auto_launch_usb,
             connection_state: ConnectionState::Disconnected,
             adb_devices: Vec::new(),
             selected_adb_serial: None,
@@ -110,15 +144,80 @@ impl CamCraftApp {
             vcam_setup_feedback: None,
             vmic_ready: false,
             available_cameras: default_cameras,
-            settings: StreamSettings::default(),
-            local_audio_gain: 1.0,
-            local_audio_muted: false,
+            settings: initial_config.settings,
+            local_audio_gain: initial_config.local_audio_gain,
+            local_audio_muted: initial_config.local_audio_muted,
+            check_updates_on_startup: initial_config.check_updates_on_startup,
+            show_event_log: initial_config.show_event_log,
             test_pattern: false,
+            update_checking: false,
+            available_update: None,
+            show_update_modal: false,
+            update_installing: false,
+            update_progress: 0.0,
+            update_status_text: None,
+            update_installed_ready_restart: false,
+            update_error: None,
+            dirty_since: None,
             telemetry: TelemetrySnapshot::default(),
             preview_texture: None,
             preview_dims: None,
             logs,
         }
+    }
+
+    fn snapshot_config(&self) -> AppConfig {
+        AppConfig {
+            language: self.explicit_lang,
+            settings: self.settings.clone(),
+            use_wifi: self.mode == ConnectionMode::Wifi,
+            wifi_host: self.wifi_host.clone(),
+            port: self.port,
+            auto_launch_usb: self.auto_launch_usb,
+            local_audio_gain: self.local_audio_gain,
+            local_audio_muted: self.local_audio_muted,
+            check_updates_on_startup: self.check_updates_on_startup,
+            show_event_log: self.show_event_log,
+        }
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty_since = Some(Instant::now());
+    }
+
+    fn flush_config_if_due(&mut self, force: bool) {
+        let should_save = match self.dirty_since {
+            Some(ts) => force || ts.elapsed() >= SAVE_DEBOUNCE,
+            None => false,
+        };
+        if should_save {
+            self.dirty_since = None;
+            if let Err(e) = config::save(&self.snapshot_config()) {
+                self.push_log(tr!(
+                    self.lang,
+                    "No se pudo guardar la configuración: {}",
+                    "Failed to save configuration: {}",
+                    e
+                ));
+            }
+        }
+    }
+
+    fn set_language(&mut self, new_lang: Lang, ctx: &egui::Context) {
+        if self.lang == new_lang && self.explicit_lang == Some(new_lang) {
+            return;
+        }
+        self.lang = new_lang;
+        self.explicit_lang = Some(new_lang);
+        let _ = self.cmd_tx.send(UiCommand::SetLanguage(new_lang));
+        let title = format!(
+            "CamCraft v{} — {}",
+            env!("CARGO_PKG_VERSION"),
+            new_lang.pick("Cámara y Micrófono Remoto", "Remote Camera & Microphone")
+        );
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        self.mark_dirty();
+        self.flush_config_if_due(true);
     }
 
     fn push_log(&mut self, line: String) {
@@ -200,8 +299,58 @@ impl CamCraftApp {
                 }
                 BackendEvent::SettingsSyncedFromDevice(remote_settings) => {
                     self.settings = remote_settings;
+                    self.mark_dirty();
                 }
                 BackendEvent::TelemetryUpdated(t) => self.telemetry = t,
+                BackendEvent::UpdateCheckFinished { manual, result } => {
+                    self.update_checking = false;
+                    match result {
+                        Ok(Some(upd)) => {
+                            self.update_error = None;
+                            self.update_status_text = Some(tr!(
+                                self.lang,
+                                "Nueva versión disponible: v{}",
+                                "New version available: v{}",
+                                upd.version
+                            ));
+                            self.available_update = Some(upd);
+                            self.show_update_modal = true;
+                        }
+                        Ok(None) => {
+                            self.update_error = None;
+                            if manual {
+                                self.update_status_text = Some(
+                                    self.lang
+                                        .pick(
+                                            "Ya tienes la última versión.",
+                                            "You already have the latest version.",
+                                        )
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if manual {
+                                self.update_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                BackendEvent::UpdateInstallProgress { progress, status } => {
+                    self.update_progress = progress;
+                    self.update_status_text = Some(status);
+                }
+                BackendEvent::UpdateInstallFinished { success, message } => {
+                    self.update_installing = false;
+                    if success {
+                        self.update_progress = 1.0;
+                        self.update_error = None;
+                        self.update_status_text = Some(message);
+                        self.update_installed_ready_restart = true;
+                    } else {
+                        self.update_error = Some(message);
+                    }
+                }
                 BackendEvent::Log(msg) => self.push_log(msg),
             }
         }
@@ -227,10 +376,156 @@ impl CamCraftApp {
         }
     }
 
-    fn send_updated_settings(&self) {
+    fn send_updated_settings(&mut self) {
+        self.mark_dirty();
         let _ = self
             .cmd_tx
             .send(UiCommand::UpdateSettings(self.settings.clone()));
+    }
+
+    fn render_update_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_update_modal {
+            return;
+        }
+        let Some(upd) = self.available_update.clone() else {
+            self.show_update_modal = false;
+            return;
+        };
+
+        let lang = self.lang;
+        egui::Window::new(tr!(
+            lang,
+            "Actualización disponible (v{})",
+            "Update available (v{})",
+            upd.version
+        ))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(480.0)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong(tr!(
+                    lang,
+                    "Versión actual: v{}  →  Nueva: v{}",
+                    "Current version: v{}  →  New: v{}",
+                    CURRENT_VERSION,
+                    upd.version
+                ));
+            });
+
+            let method_desc = match &upd.install_kind {
+                UpdateInstallKind::RpmPackage => tr!(
+                    lang,
+                    "Paquete RPM: {}",
+                    "RPM package: {}",
+                    upd.asset_name.as_deref().unwrap_or("camcraft.rpm")
+                ),
+                UpdateInstallKind::DebPackage => tr!(
+                    lang,
+                    "Paquete DEB: {}",
+                    "DEB package: {}",
+                    upd.asset_name.as_deref().unwrap_or("camcraft.deb")
+                ),
+                UpdateInstallKind::StandaloneBinary(_) => tr!(
+                    lang,
+                    "Binario Linux: {}",
+                    "Linux binary: {}",
+                    upd.asset_name.as_deref().unwrap_or("camcraft-pc")
+                ),
+                UpdateInstallKind::BrowserOnly => lang
+                    .pick(
+                        "Descarga manual desde GitHub Releases",
+                        "Manual download from GitHub Releases",
+                    )
+                    .to_string(),
+            };
+            ui.small(method_desc);
+
+            if !upd.release_notes.is_empty() {
+                ui.add_space(6.0);
+                ui.strong(lang.pick("Novedades:", "Release notes:"));
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(160.0)
+                        .show(ui, |ui| {
+                            ui.label(&upd.release_notes);
+                        });
+                });
+            }
+
+            if self.update_installing {
+                ui.add_space(8.0);
+                ui.add(
+                    egui::ProgressBar::new(self.update_progress.clamp(0.0, 1.0))
+                        .show_percentage(),
+                );
+                if let Some(status) = &self.update_status_text {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.colored_label(egui::Color32::YELLOW, status);
+                    });
+                }
+            }
+
+            if self.update_installed_ready_restart {
+                ui.add_space(8.0);
+                if let Some(msg) = &self.update_status_text {
+                    ui.colored_label(egui::Color32::LIGHT_GREEN, msg);
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(lang.pick("Reiniciar ahora", "Restart now"))
+                        .clicked()
+                    {
+                        self.flush_config_if_due(true);
+                        if updater::restart_current_app().is_ok() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                    if ui.button(lang.pick("Cerrar", "Close")).clicked() {
+                        self.show_update_modal = false;
+                    }
+                });
+            } else {
+                if let Some(err) = &self.update_error {
+                    ui.add_space(6.0);
+                    ui.colored_label(egui::Color32::from_rgb(255, 110, 110), err);
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_enabled_ui(!self.update_installing, |ui| {
+                    ui.horizontal(|ui| {
+                        if upd.asset_url.is_some()
+                            && ui
+                                .button(lang.pick(
+                                    "Descargar e instalar",
+                                    "Download and install",
+                                ))
+                                .clicked()
+                        {
+                            self.update_installing = true;
+                            self.update_progress = 0.0;
+                            self.update_error = None;
+                            let _ = self.cmd_tx.send(UiCommand::InstallUpdate(upd.clone()));
+                        }
+
+                        if ui
+                            .button(lang.pick("Abrir en GitHub", "Open on GitHub"))
+                            .clicked()
+                        {
+                            updater::open_url_in_browser(&upd.html_url);
+                        }
+
+                        if ui.button(lang.pick("Más tarde", "Later")).clicked() {
+                            self.show_update_modal = false;
+                        }
+                    });
+                });
+            }
+        });
     }
 
     fn render_vcam_setup_modal(&mut self, ctx: &egui::Context) {
@@ -238,11 +533,18 @@ impl CamCraftApp {
             return;
         }
 
+        let lang = self.lang;
         let needs_pkg_install = !self.vcam_module_installed;
         let title = if needs_pkg_install {
-            "Instalar Driver de Cámara Virtual (v4l2loopback)"
+            lang.pick(
+                "Instalar Driver de Cámara Virtual (v4l2loopback)",
+                "Install Virtual Camera Driver (v4l2loopback)",
+            )
         } else {
-            "Activar Cámara Web Virtual (v4l2loopback)"
+            lang.pick(
+                "Activar Cámara Web Virtual (v4l2loopback)",
+                "Enable Virtual Webcam (v4l2loopback)",
+            )
         };
 
         egui::Window::new(title)
@@ -254,46 +556,61 @@ impl CamCraftApp {
                 if needs_pkg_install {
                     ui.colored_label(
                         egui::Color32::from_rgb(255, 210, 100),
-                        "Aviso: El módulo del kernel 'v4l2loopback' no está instalado en tu sistema.",
+                        lang.pick(
+                            "Aviso: El módulo del kernel 'v4l2loopback' no está instalado en tu sistema.",
+                            "Notice: The 'v4l2loopback' kernel module is not installed on your system.",
+                        ),
                     );
                     ui.add_space(4.0);
 
                     if let Some(distro) = &self.detected_distro {
                         egui::Frame::group(ui.style()).show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.strong("Sistema detectado:");
+                                ui.strong(lang.pick("Sistema detectado:", "Detected OS:"));
                                 ui.label(format!(
                                     "{} (Kernel {})",
                                     distro.pretty_name, distro.kernel_release
                                 ));
                             });
                             ui.add_space(2.0);
-                            ui.strong("Paquetes que se instalarán:");
-                            ui.label(&distro.packages_summary);
+                            ui.strong(lang.pick(
+                                "Paquetes que se instalarán:",
+                                "Packages to install:",
+                            ));
+                            ui.label(distro.packages_summary(lang));
 
                             if let Some(script) = &distro.install_script {
                                 ui.add_space(4.0);
-                                egui::CollapsingHeader::new("Ver comandos de instalación exactos")
-                                    .show(ui, |ui| {
-                                        ui.monospace(script);
-                                    });
+                                egui::CollapsingHeader::new(lang.pick(
+                                    "Ver comandos de instalación exactos",
+                                    "View exact installation commands",
+                                ))
+                                .show(ui, |ui| {
+                                    ui.monospace(script);
+                                });
                             }
                         });
                     }
 
                     ui.add_space(8.0);
-                    ui.label(
+                    ui.label(lang.pick(
                         "Con tu permiso, CamCraft instalará automáticamente esta dependencia del sistema \
                          y activará la cámara virtual. Se abrirá la ventana de contraseña de Linux (Polkit) una sola vez.",
-                    );
+                        "With your permission, CamCraft will automatically install this system dependency \
+                         and enable the virtual camera. The Linux password dialog (Polkit) will appear once.",
+                    ));
                 } else {
-                    ui.label(
+                    ui.label(lang.pick(
                         "El módulo 'v4l2loopback' ya está instalado en tu sistema, pero aún no está activo en esta sesión.",
-                    );
+                        "The 'v4l2loopback' module is already installed on your system, but not loaded for this session yet.",
+                    ));
                 }
 
                 ui.add_space(8.0);
-                ui.strong("Elige cómo deseas continuar:");
+                ui.strong(lang.pick(
+                    "Elige cómo deseas continuar:",
+                    "Choose how you want to proceed:",
+                ));
                 ui.add_space(6.0);
 
                 let can_auto_install = !needs_pkg_install
@@ -305,9 +622,15 @@ impl CamCraftApp {
 
                 ui.add_enabled_ui(!self.vcam_setup_busy && can_auto_install, |ui| {
                     let session_btn = if needs_pkg_install {
-                        "1. Aceptar: Instalar driver e iniciar cámara solo por esta sesión"
+                        lang.pick(
+                            "1. Aceptar: Instalar driver e iniciar cámara solo por esta sesión",
+                            "1. Accept: Install driver and start camera for this session only",
+                        )
                     } else {
-                        "1. Iniciar cámara solo ahora (únicamente por esta sesión)"
+                        lang.pick(
+                            "1. Iniciar cámara solo ahora (únicamente por esta sesión)",
+                            "1. Start camera now (this session only)",
+                        )
                     };
 
                     if ui.button(session_btn).clicked() {
@@ -318,14 +641,23 @@ impl CamCraftApp {
                             install_missing_package: needs_pkg_install,
                         });
                     }
-                    ui.small("Activa CamCraft Camera ahora; al apagar la PC no se cargará sola.");
+                    ui.small(lang.pick(
+                        "Activa CamCraft Camera ahora; al apagar la PC no se cargará sola.",
+                        "Enables CamCraft Camera now; it won't auto-load after reboot.",
+                    ));
 
                     ui.add_space(6.0);
 
                     let perm_btn = if needs_pkg_install {
-                        "2. Aceptar: Instalar driver y dejar cámara permanente al iniciar Linux"
+                        lang.pick(
+                            "2. Aceptar: Instalar driver y dejar cámara permanente al iniciar Linux",
+                            "2. Accept: Install driver and enable permanently on Linux boot",
+                        )
                     } else {
-                        "2. Instalar de manera permanente (cargar siempre al iniciar Linux)"
+                        lang.pick(
+                            "2. Instalar de manera permanente (cargar siempre al iniciar Linux)",
+                            "2. Install permanently (auto-load on Linux boot)",
+                        )
                     };
 
                     if ui.button(perm_btn).clicked() {
@@ -336,9 +668,10 @@ impl CamCraftApp {
                             install_missing_package: needs_pkg_install,
                         });
                     }
-                    ui.small(
+                    ui.small(lang.pick(
                         "Guarda la configuración en /etc/modules-load.d y /etc/modprobe.d para no volver a preguntar.",
-                    );
+                        "Saves config to /etc/modules-load.d and /etc/modprobe.d so it won't ask again.",
+                    ));
                 });
 
                 ui.add_space(8.0);
@@ -346,7 +679,10 @@ impl CamCraftApp {
 
                 ui.add_enabled_ui(!self.vcam_setup_busy, |ui| {
                     if ui
-                        .button("Cancelar / Ahora no (usar solo vista previa en la app)")
+                        .button(lang.pick(
+                            "Cancelar / Ahora no (usar solo vista previa en la app)",
+                            "Cancel / Not now (use in-app preview only)",
+                        ))
                         .clicked()
                     {
                         self.show_vcam_setup_modal = false;
@@ -358,16 +694,16 @@ impl CamCraftApp {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        let progress = self
-                            .vcam_progress_line
-                            .as_deref()
-                            .unwrap_or("Procesando instalación...");
+                        let progress = self.vcam_progress_line.as_deref().unwrap_or_else(|| {
+                            lang.pick("Procesando instalación...", "Processing installation...")
+                        });
                         ui.colored_label(egui::Color32::YELLOW, progress);
                     });
                     if needs_pkg_install {
-                        ui.small(
+                        ui.small(lang.pick(
                             "La descarga y compilación del módulo del kernel (akmods/dkms) puede tardar entre 1 y 2 minutos.",
-                        );
+                            "Downloading and compiling the kernel module (akmods/dkms) may take 1–2 minutes.",
+                        ));
                     }
                 }
 
@@ -383,13 +719,18 @@ impl CamCraftApp {
             });
     }
 
-    fn render_top_connection_bar(&mut self, ui: &mut egui::Ui) {
+    fn render_top_connection_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let lang = self.lang;
         ui.horizontal_wrapped(|ui| {
             ui.heading("CamCraft");
             ui.separator();
 
+            let prev_mode = self.mode.clone();
             ui.selectable_value(&mut self.mode, ConnectionMode::UsbAdb, "USB (ADB)");
             ui.selectable_value(&mut self.mode, ConnectionMode::Wifi, "Wi-Fi");
+            if self.mode != prev_mode {
+                self.mark_dirty();
+            }
             ui.separator();
 
             match self.mode {
@@ -399,9 +740,12 @@ impl CamCraftApp {
                         .as_ref()
                         .and_then(|s| self.adb_devices.iter().find(|d| &d.serial == s))
                         .map(|d| format!("{} ({}) [{}]", d.model, d.serial, d.state))
-                        .unwrap_or_else(|| "Auto-detectar por USB".to_string());
+                        .unwrap_or_else(|| {
+                            lang.pick("Auto-detectar por USB", "Auto-detect over USB")
+                                .to_string()
+                        });
 
-                    egui::ComboBox::from_label("Móvil")
+                    egui::ComboBox::from_label(lang.pick("Móvil", "Phone"))
                         .selected_text(selected_label)
                         .show_ui(ui, |ui| {
                             for dev in &self.adb_devices {
@@ -414,19 +758,38 @@ impl CamCraftApp {
                             }
                         });
 
-                    ui.checkbox(&mut self.auto_launch_usb, "Auto-iniciar app en móvil")
-                        .on_hover_text(
+                    if ui
+                        .checkbox(
+                            &mut self.auto_launch_usb,
+                            lang.pick("Auto-iniciar app en móvil", "Auto-launch phone app"),
+                        )
+                        .on_hover_text(lang.pick(
                             "Abre CamCraft y arranca el servidor en el teléfono automáticamente por USB sin tocarlo.",
-                        );
+                            "Opens CamCraft and starts the server on the phone automatically over USB.",
+                        ))
+                        .changed()
+                    {
+                        self.mark_dirty();
+                    }
                 }
                 ConnectionMode::Wifi => {
-                    ui.label("IP Android:");
-                    ui.add(egui::TextEdit::singleline(&mut self.wifi_host).desired_width(130.0));
+                    ui.label(lang.pick("IP Android:", "Android IP:"));
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut self.wifi_host).desired_width(130.0))
+                        .changed()
+                    {
+                        self.mark_dirty();
+                    }
                 }
             }
 
-            ui.label("Puerto:");
-            ui.add(egui::DragValue::new(&mut self.port).range(1024..=65535));
+            ui.label(lang.pick("Puerto:", "Port:"));
+            if ui
+                .add(egui::DragValue::new(&mut self.port).range(1024..=65535))
+                .changed()
+            {
+                self.mark_dirty();
+            }
 
             let is_connected_or_busy = matches!(
                 self.connection_state,
@@ -434,7 +797,7 @@ impl CamCraftApp {
             );
 
             if !is_connected_or_busy {
-                if ui.button("Conectar").clicked() {
+                if ui.button(lang.pick("Conectar", "Connect")).clicked() {
                     match self.mode {
                         ConnectionMode::UsbAdb => {
                             let _ = self.cmd_tx.send(UiCommand::ConnectUsb {
@@ -451,34 +814,90 @@ impl CamCraftApp {
                         }
                     }
                 }
-            } else if ui.button("Desconectar").clicked() {
+            } else if ui.button(lang.pick("Desconectar", "Disconnect")).clicked() {
                 let _ = self.cmd_tx.send(UiCommand::Disconnect);
             }
 
-            if ui.button("Refrescar").clicked() {
+            if ui.button(lang.pick("Refrescar", "Refresh")).clicked() {
                 let _ = self.cmd_tx.send(UiCommand::RefreshSystemDevices);
+            }
+
+            if ui
+                .selectable_label(
+                    self.show_event_log,
+                    lang.pick("Registro", "Logs"),
+                )
+                .on_hover_text(lang.pick(
+                    "Mostrar u ocultar el panel de registro de eventos",
+                    "Show or hide the event log panel",
+                ))
+                .clicked()
+            {
+                self.show_event_log = !self.show_event_log;
+                self.mark_dirty();
+            }
+
+            ui.separator();
+
+            // Selector de idioma (Español / English)
+            let mut chosen_lang = self.lang;
+            egui::ComboBox::from_label(lang.pick("Idioma", "Language"))
+                .selected_text(self.lang.native_name())
+                .width(92.0)
+                .show_ui(ui, |ui| {
+                    for l in Lang::ALL {
+                        ui.selectable_value(&mut chosen_lang, l, l.native_name());
+                    }
+                });
+            if chosen_lang != self.lang {
+                self.set_language(chosen_lang, ctx);
+            }
+
+            if let Some(upd) = &self.available_update {
+                if !self.show_update_modal {
+                    ui.separator();
+                    let label = tr!(
+                        lang,
+                        "Actualizar a v{}",
+                        "Update to v{}",
+                        upd.version
+                    );
+                    if ui
+                        .button(egui::RichText::new(label).color(egui::Color32::LIGHT_GREEN))
+                        .clicked()
+                    {
+                        self.show_update_modal = true;
+                    }
+                }
             }
 
             ui.separator();
             let (status_text, status_color) = match &self.connection_state {
-                ConnectionState::Disconnected => ("Desconectado".to_string(), egui::Color32::GRAY),
-                ConnectionState::Connecting(t) => {
-                    (format!("Conectando a {t}..."), egui::Color32::YELLOW)
-                }
-                ConnectionState::Connected(t) => {
-                    (format!("Conectado: {t}"), egui::Color32::LIGHT_GREEN)
-                }
-                ConnectionState::Error(e) => {
-                    (format!("Error: {e}"), egui::Color32::from_rgb(255, 110, 110))
-                }
+                ConnectionState::Disconnected => (
+                    lang.pick("Desconectado", "Disconnected").to_string(),
+                    egui::Color32::GRAY,
+                ),
+                ConnectionState::Connecting(t) => (
+                    tr!(lang, "Conectando a {}...", "Connecting to {}...", t),
+                    egui::Color32::YELLOW,
+                ),
+                ConnectionState::Connected(t) => (
+                    tr!(lang, "Conectado: {}", "Connected: {}", t),
+                    egui::Color32::LIGHT_GREEN,
+                ),
+                ConnectionState::Error(e) => (
+                    tr!(lang, "Error: {}", "Error: {}", e),
+                    egui::Color32::from_rgb(255, 110, 110),
+                ),
             };
             ui.colored_label(status_color, status_text);
         });
     }
 
     fn render_right_controls(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("Salidas Virtuales (Linux)");
+            ui.heading(lang.pick("Salidas Virtuales (Linux)", "Virtual Outputs (Linux)"));
             ui.add_space(4.0);
 
             let current_vcam_label = self
@@ -486,13 +905,17 @@ impl CamCraftApp {
                 .as_ref()
                 .and_then(|p| self.vcam_devices.iter().find(|d| &d.path == p))
                 .map(|d| format!("{} ({})", d.path, d.name))
-                .unwrap_or_else(|| "Ninguna activa".to_string());
+                .unwrap_or_else(|| lang.pick("Ninguna activa", "None active").to_string());
 
             let prev_vcam = self.selected_vcam_path.clone();
             egui::ComboBox::from_label("V4L2")
                 .selected_text(current_vcam_label)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.selected_vcam_path, None, "Desactivada");
+                    ui.selectable_value(
+                        &mut self.selected_vcam_path,
+                        None,
+                        lang.pick("Desactivada", "Disabled"),
+                    );
                     for dev in &self.vcam_devices {
                         ui.selectable_value(
                             &mut self.selected_vcam_path,
@@ -509,9 +932,12 @@ impl CamCraftApp {
 
             if !self.camcraft_vcam_present {
                 let btn_text = if !self.vcam_module_installed {
-                    "Instalar y activar cámara virtual..."
+                    lang.pick(
+                        "Instalar y activar cámara virtual...",
+                        "Install and enable virtual camera...",
+                    )
                 } else {
-                    "Activar cámara virtual..."
+                    lang.pick("Activar cámara virtual...", "Enable virtual camera...")
                 };
                 if ui.button(btn_text).clicked() {
                     self.vcam_setup_feedback = None;
@@ -519,7 +945,10 @@ impl CamCraftApp {
                 }
             } else if !self.permanent_vcam_installed
                 && ui
-                    .small_button("Dejar cámara virtual permanente al arranque...")
+                    .small_button(lang.pick(
+                        "Dejar cámara virtual permanente al arranque...",
+                        "Make virtual camera permanent on boot...",
+                    ))
                     .clicked()
             {
                 self.vcam_setup_feedback = None;
@@ -528,26 +957,38 @@ impl CamCraftApp {
 
             let mic_label = if self.vmic_ready {
                 (
-                    "Micrófono virtual: ACTIVO (CamCraft Mic)",
+                    lang.pick(
+                        "Micrófono virtual: ACTIVO (CamCraft Mic)",
+                        "Virtual mic: ACTIVE (CamCraft Mic)",
+                    ),
                     egui::Color32::LIGHT_GREEN,
                 )
             } else {
                 (
-                    "Micrófono virtual: NO DISPONIBLE (verifica PipeWire/pactl)",
+                    lang.pick(
+                        "Micrófono virtual: NO DISPONIBLE (verifica PipeWire/pactl)",
+                        "Virtual mic: UNAVAILABLE (check PipeWire/pactl)",
+                    ),
                     egui::Color32::YELLOW,
                 )
             };
             ui.colored_label(mic_label.1, mic_label.0);
 
             if ui
-                .checkbox(&mut self.test_pattern, "Señal de prueba (sin teléfono)")
+                .checkbox(
+                    &mut self.test_pattern,
+                    lang.pick(
+                        "Señal de prueba (sin teléfono)",
+                        "Test pattern (without phone)",
+                    ),
+                )
                 .changed()
             {
                 let _ = self.cmd_tx.send(UiCommand::SetTestPattern(self.test_pattern));
             }
 
             ui.separator();
-            ui.heading("Control de Cámara");
+            ui.heading(lang.pick("Control de Cámara", "Camera Controls"));
             ui.add_space(4.0);
 
             let mut changed = false;
@@ -557,7 +998,9 @@ impl CamCraftApp {
                 .iter()
                 .find(|c| c.id == self.settings.camera_id)
                 .map(|c| c.name.clone())
-                .unwrap_or_else(|| format!("Cámara {}", self.settings.camera_id));
+                .unwrap_or_else(|| {
+                    tr!(lang, "Cámara {}", "Camera {}", self.settings.camera_id)
+                });
 
             let max_zoom = self
                 .available_cameras
@@ -567,7 +1010,7 @@ impl CamCraftApp {
                 .unwrap_or(8.0)
                 .max(1.0);
 
-            egui::ComboBox::from_label("Lente")
+            egui::ComboBox::from_label(lang.pick("Lente", "Lens"))
                 .selected_text(selected_cam_name)
                 .show_ui(ui, |ui| {
                     for cam in &self.available_cameras {
@@ -585,7 +1028,7 @@ impl CamCraftApp {
                 });
 
             let current_res = format!("{}x{}", self.settings.width, self.settings.height);
-            egui::ComboBox::from_label("Resolución")
+            egui::ComboBox::from_label(lang.pick("Resolución", "Resolution"))
                 .selected_text(&current_res)
                 .show_ui(ui, |ui| {
                     for (w, h, label) in [
@@ -632,7 +1075,10 @@ impl CamCraftApp {
             }
 
             if ui
-                .add(egui::Slider::new(&mut self.settings.exposure_ev, -4..=4).text("Exposición EV"))
+                .add(
+                    egui::Slider::new(&mut self.settings.exposure_ev, -4..=4)
+                        .text(lang.pick("Exposición EV", "Exposure EV")),
+                )
                 .changed()
             {
                 changed = true;
@@ -640,13 +1086,19 @@ impl CamCraftApp {
 
             ui.horizontal(|ui| {
                 if ui
-                    .checkbox(&mut self.settings.torch, "Linterna / Flash")
+                    .checkbox(
+                        &mut self.settings.torch,
+                        lang.pick("Linterna / Flash", "Torch / Flash"),
+                    )
                     .changed()
                 {
                     changed = true;
                 }
                 if ui
-                    .checkbox(&mut self.settings.auto_focus, "Auto-enfoque")
+                    .checkbox(
+                        &mut self.settings.auto_focus,
+                        lang.pick("Auto-enfoque", "Auto-focus"),
+                    )
                     .changed()
                 {
                     changed = true;
@@ -654,16 +1106,22 @@ impl CamCraftApp {
             });
 
             ui.horizontal(|ui| {
-                if ui.button("Enfocar ahora").clicked() {
+                if ui
+                    .button(lang.pick("Enfocar ahora", "Focus now"))
+                    .clicked()
+                {
                     let _ = self.cmd_tx.send(UiCommand::TriggerAutofocus);
                 }
-                if ui.button("Forzar Keyframe").clicked() {
+                if ui
+                    .button(lang.pick("Forzar Keyframe", "Force Keyframe"))
+                    .clicked()
+                {
                     let _ = self.cmd_tx.send(UiCommand::RequestKeyframe);
                 }
             });
 
             ui.add_space(6.0);
-            ui.label("Orientación y Espejo:");
+            ui.label(lang.pick("Orientación y Espejo:", "Orientation & Mirror:"));
             ui.horizontal(|ui| {
                 for deg in [0u16, 90, 180, 270] {
                     if ui
@@ -676,13 +1134,19 @@ impl CamCraftApp {
             });
             ui.horizontal(|ui| {
                 if ui
-                    .checkbox(&mut self.settings.mirror_horizontal, "Espejo H")
+                    .checkbox(
+                        &mut self.settings.mirror_horizontal,
+                        lang.pick("Espejo H", "Mirror H"),
+                    )
                     .changed()
                 {
                     changed = true;
                 }
                 if ui
-                    .checkbox(&mut self.settings.mirror_vertical, "Espejo V")
+                    .checkbox(
+                        &mut self.settings.mirror_vertical,
+                        lang.pick("Espejo V", "Mirror V"),
+                    )
                     .changed()
                 {
                     changed = true;
@@ -694,11 +1158,17 @@ impl CamCraftApp {
             }
 
             ui.separator();
-            ui.heading("Audio (Micrófono)");
+            ui.heading(lang.pick("Audio (Micrófono)", "Audio (Microphone)"));
             ui.add_space(4.0);
 
             if ui
-                .checkbox(&mut self.settings.audio_enabled, "Capturar micrófono del teléfono")
+                .checkbox(
+                    &mut self.settings.audio_enabled,
+                    lang.pick(
+                        "Capturar micrófono del teléfono",
+                        "Capture phone microphone",
+                    ),
+                )
                 .changed()
             {
                 self.send_updated_settings();
@@ -706,18 +1176,25 @@ impl CamCraftApp {
 
             let mut local_audio_changed = false;
             if ui
-                .checkbox(&mut self.local_audio_muted, "Silenciar en PC (Mute)")
+                .checkbox(
+                    &mut self.local_audio_muted,
+                    lang.pick("Silenciar en PC (Mute)", "Mute on PC"),
+                )
                 .changed()
             {
                 local_audio_changed = true;
             }
             if ui
-                .add(egui::Slider::new(&mut self.local_audio_gain, 0.0..=3.0).text("Ganancia"))
+                .add(
+                    egui::Slider::new(&mut self.local_audio_gain, 0.0..=3.0)
+                        .text(lang.pick("Ganancia", "Gain")),
+                )
                 .changed()
             {
                 local_audio_changed = true;
             }
             if local_audio_changed {
+                self.mark_dirty();
                 let _ = self.cmd_tx.send(UiCommand::SetLocalAudioGain {
                     gain: self.local_audio_gain,
                     muted: self.local_audio_muted,
@@ -726,29 +1203,34 @@ impl CamCraftApp {
 
             ui.add(
                 egui::ProgressBar::new(self.telemetry.audio_peak_level.clamp(0.0, 1.0))
-                    .text("Nivel de entrada"),
+                    .text(lang.pick("Nivel de entrada", "Input level")),
             );
 
             ui.separator();
-            ui.heading("Telemetría");
+            ui.heading(lang.pick("Telemetría", "Telemetry"));
             egui::Grid::new("telemetry_grid")
                 .num_columns(2)
                 .spacing([12.0, 4.0])
                 .show(ui, |ui| {
-                    ui.label("Modelo:");
+                    ui.label(lang.pick("Modelo:", "Model:"));
                     ui.label(self.telemetry.device_model.as_deref().unwrap_or("—"));
                     ui.end_row();
 
-                    ui.label("Batería:");
+                    ui.label(lang.pick("Batería:", "Battery:"));
                     let bat = match self.telemetry.battery_percent {
-                        Some(p) if self.telemetry.charging => format!("{p}% (Cargando)"),
+                        Some(p) if self.telemetry.charging => tr!(
+                            lang,
+                            "{}% (Cargando)",
+                            "{}% (Charging)",
+                            p
+                        ),
                         Some(p) => format!("{p}%"),
                         None => "—".to_string(),
                     };
                     ui.label(bat);
                     ui.end_row();
 
-                    ui.label("Latencia RTT:");
+                    ui.label(lang.pick("Latencia RTT:", "RTT Latency:"));
                     ui.label(
                         self.telemetry
                             .rtt_ms
@@ -764,7 +1246,7 @@ impl CamCraftApp {
                     ));
                     ui.end_row();
 
-                    ui.label("Paquetes V / A:");
+                    ui.label(lang.pick("Paquetes V / A:", "Packets V / A:"));
                     ui.label(format!(
                         "{} / {}",
                         self.telemetry.received_video_packets,
@@ -772,10 +1254,53 @@ impl CamCraftApp {
                     ));
                     ui.end_row();
                 });
+
+            ui.separator();
+            ui.heading(lang.pick("Actualizaciones", "Updates"));
+            ui.small(format!("CamCraft v{CURRENT_VERSION}"));
+
+            if ui
+                .checkbox(
+                    &mut self.check_updates_on_startup,
+                    lang.pick(
+                        "Buscar actualizaciones al iniciar",
+                        "Check for updates on startup",
+                    ),
+                )
+                .changed()
+            {
+                self.mark_dirty();
+            }
+
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(!self.update_checking && !self.update_installing, |ui| {
+                    if ui
+                        .button(lang.pick("Buscar actualizaciones", "Check for updates"))
+                        .clicked()
+                    {
+                        self.update_checking = true;
+                        self.update_error = None;
+                        self.update_status_text = None;
+                        let _ = self
+                            .cmd_tx
+                            .send(UiCommand::CheckForUpdates { manual: true });
+                    }
+                });
+                if self.update_checking {
+                    ui.spinner();
+                }
+            });
+
+            if let Some(err) = &self.update_error {
+                ui.colored_label(egui::Color32::from_rgb(255, 110, 110), err);
+            } else if let Some(status) = &self.update_status_text {
+                ui.small(status);
+            }
         });
     }
 
     fn render_center_preview(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
         let avail = ui.available_size();
         if let (Some(tex), Some((w, h))) = (&self.preview_texture, self.preview_dims) {
             let aspect = (w as f32) / (h.max(1) as f32);
@@ -795,10 +1320,11 @@ impl CamCraftApp {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(avail.y * 0.35);
-                    ui.heading("Sin señal de video activa");
-                    ui.label(
+                    ui.heading(lang.pick("Sin señal de video activa", "No active video signal"));
+                    ui.label(lang.pick(
                         "Conecta tu Android por USB (inicia la app sola en el móvil) o Wi-Fi, o activa 'Señal de prueba'.",
-                    );
+                        "Connect your Android via USB (auto-launches the phone app) or Wi-Fi, or enable 'Test pattern'.",
+                    ));
                 });
             });
         }
@@ -808,30 +1334,40 @@ impl CamCraftApp {
 impl eframe::App for CamCraftApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
+        self.flush_config_if_due(false);
         self.render_vcam_setup_modal(ctx);
+        self.render_update_modal(ctx);
+
+        let lang = self.lang;
 
         egui::TopBottomPanel::top("camcraft_top_bar").show(ctx, |ui| {
-            self.render_top_connection_bar(ui);
+            self.render_top_connection_bar(ui, ctx);
         });
 
-        egui::TopBottomPanel::bottom("camcraft_logs")
-            .resizable(true)
-            .default_height(105.0)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong("Registro de eventos");
-                    if ui.small_button("Limpiar").clicked() {
-                        self.logs.clear();
-                    }
-                });
-                egui::ScrollArea::vertical()
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        for line in &self.logs {
-                            ui.monospace(line);
+        if self.show_event_log {
+            egui::TopBottomPanel::bottom("camcraft_logs")
+                .resizable(true)
+                .default_height(105.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(lang.pick("Registro de eventos", "Event log"));
+                        if ui.small_button(lang.pick("Limpiar", "Clear")).clicked() {
+                            self.logs.clear();
+                        }
+                        if ui.small_button(lang.pick("Ocultar ✕", "Hide ✕")).clicked() {
+                            self.show_event_log = false;
+                            self.mark_dirty();
                         }
                     });
-            });
+                    egui::ScrollArea::vertical()
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for line in &self.logs {
+                                ui.monospace(line);
+                            }
+                        });
+                });
+        }
 
         egui::SidePanel::right("camcraft_controls")
             .resizable(true)
@@ -843,5 +1379,9 @@ impl eframe::App for CamCraftApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             self.render_center_preview(ui);
         });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.flush_config_if_due(true);
     }
 }

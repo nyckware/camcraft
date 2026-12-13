@@ -4,6 +4,14 @@ Todos los cambios notables de CamCraft se documentan en este archivo.
 
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el versionado sigue [SemVer](https://semver.org/lang/es/).
 
+## [Unreleased]
+
+### Añadido
+- Persistencia automática de configuración en la app de PC (`~/.config/camcraft/settings.json`) y en la app de Android (`SharedPreferences`).
+- Selector de idioma **Español / English** en vivo en ambas aplicaciones (detección automática del idioma del sistema por defecto).
+- Sistema de actualizaciones en la app de PC conectado a GitHub Releases (`nyckware/camcraft`), con detección automática del tipo de instalación (`.rpm`, `.deb` o binario Linux), barra de progreso y reinicio directo.
+- Botón en la barra superior de la app de PC para activar o desactivar el panel de **Registro de eventos** (desactivado por defecto).
+
 ## [0.1.0] - 2026-12-13
 
 ### Añadido

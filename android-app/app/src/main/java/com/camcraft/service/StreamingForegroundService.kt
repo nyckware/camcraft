@@ -43,8 +43,12 @@ class StreamingForegroundService : Service() {
 
     private fun startStreaming() {
         createNotificationChannel()
-        val notification =
-            buildNotification("Esperando conexión en puerto ${CamCraftProtocol.DEFAULT_PORT}...")
+        val lang = CamCraftSession.language.value
+        val waitingText = lang.pick(
+            "Esperando conexión en puerto ${CamCraftProtocol.DEFAULT_PORT}...",
+            "Waiting for connection on port ${CamCraftProtocol.DEFAULT_PORT}..."
+        )
+        val notification = buildNotification(waitingText)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             startForeground(
@@ -64,10 +68,17 @@ class StreamingForegroundService : Service() {
         }
 
         CamCraftSession.startServer(applicationContext) { peer ->
+            val l = CamCraftSession.language.value
             val text = if (peer != null) {
-                "Transmitiendo cámara y audio a $peer"
+                l.pick(
+                    "Transmitiendo cámara y audio a $peer",
+                    "Streaming camera and audio to $peer"
+                )
             } else {
-                "Esperando conexión en puerto ${CamCraftProtocol.DEFAULT_PORT}..."
+                l.pick(
+                    "Esperando conexión en puerto ${CamCraftProtocol.DEFAULT_PORT}...",
+                    "Waiting for connection on port ${CamCraftProtocol.DEFAULT_PORT}..."
+                )
             }
             val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
             nm.notify(NOTIFICATION_ID, buildNotification(text))
@@ -108,8 +119,9 @@ class StreamingForegroundService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE
         )
+        val title = CamCraftSession.language.value.pick("CamCraft Activo", "CamCraft Active")
         return Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("CamCraft Activo")
+            .setContentTitle(title)
             .setContentText(statusText)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setContentIntent(openIntent)

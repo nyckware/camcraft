@@ -1,9 +1,12 @@
 mod app;
+mod config;
+mod i18n;
 mod media;
 mod outputs;
 mod protocol;
 mod state;
 mod transport;
+mod updater;
 
 use crate::app::CamCraftApp;
 use crate::state::{BackendEvent, PreviewFrame, UiCommand};
@@ -16,6 +19,14 @@ fn main() -> eframe::Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+
+    let initial_config = config::load_or_default();
+    let initial_lang = initial_config.lang();
+    let window_title = format!(
+        "CamCraft v{} — {}",
+        env!("CARGO_PKG_VERSION"),
+        initial_lang.pick("Cámara y Micrófono Remoto", "Remote Camera & Microphone")
+    );
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -33,11 +44,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 740.0])
             .with_min_inner_size([880.0, 560.0])
-            .with_title(concat!(
-                "CamCraft v",
-                env!("CARGO_PKG_VERSION"),
-                " — Cámara y Micrófono Remoto"
-            )),
+            .with_title(window_title),
         ..Default::default()
     };
 
@@ -46,10 +53,21 @@ fn main() -> eframe::Result<()> {
         native_options,
         Box::new(move |cc| {
             let egui_ctx = cc.egui_ctx.clone();
+            let backend_cfg = initial_config.clone();
             rt_handle.spawn(transport::run_backend_loop(
-                cmd_rx, evt_tx, frame_tx, egui_ctx,
+                backend_cfg,
+                cmd_rx,
+                evt_tx,
+                frame_tx,
+                egui_ctx,
             ));
-            Ok(Box::new(CamCraftApp::new(cc, cmd_tx, evt_rx, frame_rx)))
+            Ok(Box::new(CamCraftApp::new(
+                cc,
+                initial_config,
+                cmd_tx,
+                evt_rx,
+                frame_rx,
+            )))
         }),
     )
 }

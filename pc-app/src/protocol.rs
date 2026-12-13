@@ -166,6 +166,7 @@ pub struct CameraInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct StreamSettings {
     pub camera_id: String,
     pub width: u32,
