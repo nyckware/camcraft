@@ -15,13 +15,38 @@ pub struct AdbDevice {
 }
 
 fn resolve_adb_binary() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        let sdk_adb = PathBuf::from(home).join("Android/Sdk/platform-tools/adb");
-        if sdk_adb.is_file() {
-            return sdk_adb;
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let local_adb = dir.join("adb.exe");
+                if local_adb.is_file() {
+                    return local_adb;
+                }
+            }
         }
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let sdk_adb = PathBuf::from(local_app_data)
+                .join("Android")
+                .join("Sdk")
+                .join("platform-tools")
+                .join("adb.exe");
+            if sdk_adb.is_file() {
+                return sdk_adb;
+            }
+        }
+        return PathBuf::from("adb.exe");
     }
-    PathBuf::from("adb")
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let sdk_adb = PathBuf::from(home).join("Android/Sdk/platform-tools/adb");
+            if sdk_adb.is_file() {
+                return sdk_adb;
+            }
+        }
+        PathBuf::from("adb")
+    }
 }
 
 /// Lista los teléfonos Android detectados por `adb devices -l`.

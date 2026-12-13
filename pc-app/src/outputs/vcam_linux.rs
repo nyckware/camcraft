@@ -1,5 +1,5 @@
 use crate::i18n::Lang;
-use crate::outputs::{VirtualCamera, VirtualDeviceInfo};
+use crate::outputs::{DistroDetection, DistroFamily, VirtualCamera, VirtualDeviceInfo};
 use crate::tr;
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
@@ -18,50 +18,6 @@ const V4L2_PIX_FMT_YUYV: u32 = u32::from_le_bytes(*b"YUYV");
 
 pub const CAMCRAFT_VIDEO_NR: u32 = 10;
 pub const CAMCRAFT_CARD_LABEL: &str = "CamCraft Camera";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DistroFamily {
-    Fedora,
-    DebianUbuntu,
-    Arch,
-    OpenSuse,
-    Unknown,
-}
-
-#[derive(Debug, Clone)]
-pub struct DistroDetection {
-    pub pretty_name: String,
-    pub kernel_release: String,
-    pub family: DistroFamily,
-    pub install_script: Option<String>,
-}
-
-impl DistroDetection {
-    pub fn packages_summary(&self, lang: Lang) -> &'static str {
-        match self.family {
-            DistroFamily::Fedora => lang.pick(
-                "Repositorio RPM Fusion Free (si falta), akmod-v4l2loopback y kernel-devel (compilado con akmods)",
-                "RPM Fusion Free repository (if missing), akmod-v4l2loopback, and kernel-devel (built with akmods)",
-            ),
-            DistroFamily::DebianUbuntu => lang.pick(
-                "v4l2loopback-dkms y linux-headers para el kernel actual (vía apt-get)",
-                "v4l2loopback-dkms and linux-headers for the running kernel (via apt-get)",
-            ),
-            DistroFamily::Arch => lang.pick(
-                "v4l2loopback-dkms (vía pacman)",
-                "v4l2loopback-dkms (via pacman)",
-            ),
-            DistroFamily::OpenSuse => lang.pick(
-                "v4l2loopback-kmp-default (vía zypper)",
-                "v4l2loopback-kmp-default (via zypper)",
-            ),
-            DistroFamily::Unknown => lang.pick(
-                "Distribución no reconocida automáticamente (instala v4l2loopback manualmente)",
-                "Distribution not recognized automatically (install v4l2loopback manually)",
-            ),
-        }
-    }
-}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -224,7 +180,7 @@ pub fn detect_linux_distro() -> DistroDetection {
              depmod -a"
                 .to_string(),
         ),
-        DistroFamily::Unknown => None,
+        DistroFamily::Windows | DistroFamily::Unknown => None,
     };
 
     DistroDetection {

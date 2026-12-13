@@ -1,7 +1,6 @@
 use crate::config::{self, AppConfig};
 use crate::i18n::Lang;
-use crate::outputs::vcam_linux::DistroDetection;
-use crate::outputs::VirtualDeviceInfo;
+use crate::outputs::{DistroDetection, VirtualDeviceInfo};
 use crate::protocol::{CameraInfo, StreamSettings};
 use crate::state::{
     BackendEvent, ConnectionMode, ConnectionState, PreviewFrame, TelemetrySnapshot, UiCommand,
@@ -561,10 +560,18 @@ impl CamCraftApp {
                     }
                     ui.vertical(|ui| {
                         ui.strong(format!("CamCraft v{CURRENT_VERSION}"));
-                        ui.small(lang.pick(
-                            "Cámara web y micrófono remoto desde Android para Linux",
-                            "Remote webcam & microphone from Android for Linux",
-                        ));
+                        let subtitle = if cfg!(target_os = "windows") {
+                            lang.pick(
+                                "Cámara web y micrófono remoto desde Android para Windows",
+                                "Remote webcam & microphone from Android for Windows",
+                            )
+                        } else {
+                            lang.pick(
+                                "Cámara web y micrófono remoto desde Android para Linux",
+                                "Remote webcam & microphone from Android for Linux",
+                            )
+                        };
+                        ui.small(subtitle);
                     });
                 });
                 ui.add_space(4.0);
@@ -1181,82 +1188,97 @@ impl CamCraftApp {
     fn render_right_controls(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading(lang.pick("Salidas Virtuales (Linux)", "Virtual Outputs (Linux)"));
+            let outputs_heading = if cfg!(target_os = "windows") {
+                lang.pick("Salidas Virtuales (Windows)", "Virtual Outputs (Windows)")
+            } else {
+                lang.pick("Salidas Virtuales (Linux)", "Virtual Outputs (Linux)")
+            };
+            ui.heading(outputs_heading);
             ui.add_space(4.0);
 
-            let current_vcam_label = self
-                .selected_vcam_path
-                .as_ref()
-                .and_then(|p| self.vcam_devices.iter().find(|d| &d.path == p))
-                .map(|d| format!("{} ({})", d.path, d.name))
-                .unwrap_or_else(|| lang.pick("Ninguna activa", "None active").to_string());
+            if cfg!(target_os = "windows") {
+                ui.colored_label(
+                    egui::Color32::from_rgb(255, 210, 100),
+                    lang.pick(
+                        "Vista previa y control remoto activos. Driver de cámara/micrófono virtual en Windows en desarrollo.",
+                        "Live preview and remote controls active. Windows virtual camera/mic driver in progress.",
+                    ),
+                );
+            } else {
+                let current_vcam_label = self
+                    .selected_vcam_path
+                    .as_ref()
+                    .and_then(|p| self.vcam_devices.iter().find(|d| &d.path == p))
+                    .map(|d| format!("{} ({})", d.path, d.name))
+                    .unwrap_or_else(|| lang.pick("Ninguna activa", "None active").to_string());
 
-            let prev_vcam = self.selected_vcam_path.clone();
-            egui::ComboBox::from_label("V4L2")
-                .selected_text(current_vcam_label)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut self.selected_vcam_path,
-                        None,
-                        lang.pick("Desactivada", "Disabled"),
-                    );
-                    for dev in &self.vcam_devices {
+                let prev_vcam = self.selected_vcam_path.clone();
+                egui::ComboBox::from_label("V4L2")
+                    .selected_text(current_vcam_label)
+                    .show_ui(ui, |ui| {
                         ui.selectable_value(
                             &mut self.selected_vcam_path,
-                            Some(dev.path.clone()),
-                            format!("{} ({})", dev.path, dev.name),
+                            None,
+                            lang.pick("Desactivada", "Disabled"),
                         );
-                    }
-                });
-            if self.selected_vcam_path != prev_vcam {
-                let _ = self.cmd_tx.send(UiCommand::SelectVirtualCamera {
-                    device_path: self.selected_vcam_path.clone(),
-                });
-            }
+                        for dev in &self.vcam_devices {
+                            ui.selectable_value(
+                                &mut self.selected_vcam_path,
+                                Some(dev.path.clone()),
+                                format!("{} ({})", dev.path, dev.name),
+                            );
+                        }
+                    });
+                if self.selected_vcam_path != prev_vcam {
+                    let _ = self.cmd_tx.send(UiCommand::SelectVirtualCamera {
+                        device_path: self.selected_vcam_path.clone(),
+                    });
+                }
 
-            if !self.camcraft_vcam_present {
-                let btn_text = if !self.vcam_module_installed {
-                    lang.pick(
-                        "Instalar y activar cámara virtual...",
-                        "Install and enable virtual camera...",
-                    )
-                } else {
-                    lang.pick("Activar cámara virtual...", "Enable virtual camera...")
-                };
-                if ui.button(btn_text).clicked() {
+                if !self.camcraft_vcam_present {
+                    let btn_text = if !self.vcam_module_installed {
+                        lang.pick(
+                            "Instalar y activar cámara virtual...",
+                            "Install and enable virtual camera...",
+                        )
+                    } else {
+                        lang.pick("Activar cámara virtual...", "Enable virtual camera...")
+                    };
+                    if ui.button(btn_text).clicked() {
+                        self.vcam_setup_feedback = None;
+                        self.show_vcam_setup_modal = true;
+                    }
+                } else if !self.permanent_vcam_installed
+                    && ui
+                        .small_button(lang.pick(
+                            "Dejar cámara virtual permanente al arranque...",
+                            "Make virtual camera permanent on boot...",
+                        ))
+                        .clicked()
+                {
                     self.vcam_setup_feedback = None;
                     self.show_vcam_setup_modal = true;
                 }
-            } else if !self.permanent_vcam_installed
-                && ui
-                    .small_button(lang.pick(
-                        "Dejar cámara virtual permanente al arranque...",
-                        "Make virtual camera permanent on boot...",
-                    ))
-                    .clicked()
-            {
-                self.vcam_setup_feedback = None;
-                self.show_vcam_setup_modal = true;
-            }
 
-            let mic_label = if self.vmic_ready {
-                (
-                    lang.pick(
-                        "Micrófono virtual: ACTIVO (CamCraft Mic)",
-                        "Virtual mic: ACTIVE (CamCraft Mic)",
-                    ),
-                    egui::Color32::LIGHT_GREEN,
-                )
-            } else {
-                (
-                    lang.pick(
-                        "Micrófono virtual: NO DISPONIBLE (verifica PipeWire/pactl)",
-                        "Virtual mic: UNAVAILABLE (check PipeWire/pactl)",
-                    ),
-                    egui::Color32::YELLOW,
-                )
-            };
-            ui.colored_label(mic_label.1, mic_label.0);
+                let mic_label = if self.vmic_ready {
+                    (
+                        lang.pick(
+                            "Micrófono virtual: ACTIVO (CamCraft Mic)",
+                            "Virtual mic: ACTIVE (CamCraft Mic)",
+                        ),
+                        egui::Color32::LIGHT_GREEN,
+                    )
+                } else {
+                    (
+                        lang.pick(
+                            "Micrófono virtual: NO DISPONIBLE (verifica PipeWire/pactl)",
+                            "Virtual mic: UNAVAILABLE (check PipeWire/pactl)",
+                        ),
+                        egui::Color32::YELLOW,
+                    )
+                };
+                ui.colored_label(mic_label.1, mic_label.0);
+            }
 
             if ui
                 .checkbox(

@@ -89,13 +89,28 @@ impl AppConfig {
     }
 }
 
-/// `$XDG_CONFIG_HOME/camcraft/settings.json` (o `~/.config/camcraft/settings.json`).
+/// Ruta persistente de configuración:
+/// - Linux: `$XDG_CONFIG_HOME/camcraft/settings.json` (o `~/.config/camcraft/settings.json`).
+/// - Windows: `%APPDATA%\CamCraft\settings.json`.
 pub fn config_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("camcraft").join("settings.json"))
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(|h| PathBuf::from(h).join("AppData").join("Roaming"))
+            })?;
+        Some(base.join("CamCraft").join("settings.json"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+        Some(base.join("camcraft").join("settings.json"))
+    }
 }
 
 /// Lee la configuración guardada; si no existe o está dañada, devuelve la de fábrica.

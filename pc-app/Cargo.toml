@@ -10,7 +10,6 @@ anyhow = "1.0"
 eframe = "0.29"
 egui = "0.29"
 hmac = "0.12"
-libc = "0.2"
 mdns-sd = "0.11"
 openh264 = "0.9"
 p256 = { version = "0.13", features = ["ecdh"] }
@@ -22,3 +21,9 @@ sha2 = "0.10"
 tokio = { version = "1.40", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "process", "fs", "macros"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winresource = "0.1"

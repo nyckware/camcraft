@@ -4,6 +4,14 @@ Todos los cambios notables de CamCraft se documentan en este archivo.
 
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el versionado sigue [SemVer](https://semver.org/lang/es/).
 
+## [Unreleased]
+
+### Añadido
+- Preparación y soporte de compilación nativa para **Windows (`x86_64`)**:
+  - Desacoplamiento multiplataforma de salidas virtuales (`outputs/vcam_windows.rs`, `outputs/vmic_windows.rs`), configuración en `%APPDATA%\CamCraft\settings.json`, detección de `adb.exe` y actualizador automático de binarios `.exe`.
+  - Incrustación del icono oficial (`assets/icon.ico`) y metadatos en el ejecutable de Windows (`build.rs` + `windows_subsystem = "windows"`).
+  - Workflow de **GitHub Actions** (`.github/workflows/build-windows.yml`) para compilar y adjuntar automáticamente `camcraft-pc-<version>-windows-x86_64.exe` en cada Release.
+
 ## [0.1.4] - 2026-12-13
 
 ### Añadido
