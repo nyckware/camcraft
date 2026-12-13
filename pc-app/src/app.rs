@@ -1197,13 +1197,83 @@ impl CamCraftApp {
             ui.add_space(4.0);
 
             if cfg!(target_os = "windows") {
-                ui.colored_label(
-                    egui::Color32::from_rgb(255, 210, 100),
-                    lang.pick(
-                        "Vista previa y control remoto activos. Driver de cámara/micrófono virtual en Windows en desarrollo.",
-                        "Live preview and remote controls active. Windows virtual camera/mic driver in progress.",
-                    ),
-                );
+                if self.camcraft_vcam_present {
+                    ui.colored_label(
+                        egui::Color32::LIGHT_GREEN,
+                        lang.pick(
+                            "Cámara virtual: ACTIVA (CamCraft Camera DirectShow)",
+                            "Virtual camera: ACTIVE (CamCraft Camera DirectShow)",
+                        ),
+                    );
+                } else {
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        lang.pick(
+                            "Cámara virtual: NO REGISTRADA (camcraft-vcam.dll)",
+                            "Virtual camera: NOT REGISTERED (camcraft-vcam.dll)",
+                        ),
+                    );
+                    ui.add_enabled_ui(!self.vcam_setup_busy, |ui| {
+                        if ui
+                            .button(lang.pick(
+                                "Registrar cámara virtual (DirectShow)...",
+                                "Register virtual camera (DirectShow)...",
+                            ))
+                            .clicked()
+                        {
+                            self.vcam_setup_busy = true;
+                            self.vcam_setup_feedback = None;
+                            let _ = self.cmd_tx.send(UiCommand::SetupVirtualCamera {
+                                mode: VcamSetupMode::PermanentOnBoot,
+                                install_missing_package: true,
+                            });
+                        }
+                    });
+                    if self.vcam_setup_busy {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            let progress = self.vcam_progress_line.as_deref().unwrap_or_else(|| {
+                                lang.pick("Registrando DLL...", "Registering DLL...")
+                            });
+                            ui.colored_label(egui::Color32::YELLOW, progress);
+                        });
+                    }
+                    if let Some((ok, msg)) = &self.vcam_setup_feedback {
+                        let color = if *ok {
+                            egui::Color32::LIGHT_GREEN
+                        } else {
+                            egui::Color32::from_rgb(255, 110, 110)
+                        };
+                        ui.colored_label(color, msg);
+                    }
+                }
+
+                if self.vmic_ready {
+                    ui.colored_label(
+                        egui::Color32::LIGHT_GREEN,
+                        lang.pick(
+                            "Micrófono virtual: ACTIVO (WASAPI → VB-Cable)",
+                            "Virtual mic: ACTIVE (WASAPI → VB-Cable)",
+                        ),
+                    );
+                } else {
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        lang.pick(
+                            "Micrófono virtual: VB-Cable no detectado (WASAPI)",
+                            "Virtual mic: VB-Cable not detected (WASAPI)",
+                        ),
+                    );
+                    if ui
+                        .small_button(lang.pick(
+                            "Descargar VB-Cable (gratis)...",
+                            "Download VB-Cable (free)...",
+                        ))
+                        .clicked()
+                    {
+                        updater::open_url_in_browser("https://vb-audio.com/Cable/");
+                    }
+                }
             } else {
                 let current_vcam_label = self
                     .selected_vcam_path
