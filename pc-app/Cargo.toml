@@ -1,6 +1,6 @@
 [package]
 name = "camcraft-pc"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Cliente de escritorio en Rust para CamCraft (cámara web y micrófono remoto desde Android)"
 
