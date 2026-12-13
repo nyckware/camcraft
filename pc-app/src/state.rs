@@ -57,11 +57,13 @@ pub enum UiCommand {
     ConnectUsb {
         serial: Option<String>,
         port: u16,
+        pin: String,
         auto_launch_app: bool,
     },
     ConnectWifi {
         host: String,
         port: u16,
+        pin: String,
     },
     Disconnect,
     UpdateSettings(StreamSettings),

@@ -1,3 +1,4 @@
+use crate::crypto::{CipherChannel, AES_GCM_TAG_LEN};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -11,6 +12,7 @@ pub const DEFAULT_PORT: u16 = 7878;
 pub const FLAG_KEYFRAME: u8 = 0x01;
 pub const FLAG_CODEC_CONFIG: u8 = 0x02;
 pub const FLAG_AUDIO_OPUS: u8 = 0x04;
+pub const FLAG_ENCRYPTED: u8 = 0x80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -20,6 +22,9 @@ pub enum PacketType {
     ControlJson = 3,
     Ping = 4,
     Pong = 5,
+    AuthServerHello = 6,
+    AuthClientHello = 7,
+    AuthResult = 8,
 }
 
 impl PacketType {
@@ -30,6 +35,9 @@ impl PacketType {
             3 => Ok(Self::ControlJson),
             4 => Ok(Self::Ping),
             5 => Ok(Self::Pong),
+            6 => Ok(Self::AuthServerHello),
+            7 => Ok(Self::AuthClientHello),
+            8 => Ok(Self::AuthResult),
             other => bail!("Tipo de paquete CCRF desconocido: 0x{other:02X}"),
         }
     }
@@ -127,6 +135,18 @@ impl Packet {
         }
     }
 
+    pub fn auth_client_hello(payload: Vec<u8>, timestamp_us: u64) -> Self {
+        Self {
+            header: PacketHeader {
+                packet_type: PacketType::AuthClientHello,
+                flags: 0,
+                timestamp_us,
+                payload_len: payload.len() as u32,
+            },
+            payload,
+        }
+    }
+
     pub async fn read_from<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self> {
         let mut hdr_buf = [0u8; HEADER_LEN];
         reader
@@ -144,12 +164,58 @@ impl Packet {
         Ok(Self { header, payload })
     }
 
+    pub async fn read_encrypted<R: AsyncRead + Unpin>(
+        reader: &mut R,
+        rx_cipher: &mut CipherChannel,
+    ) -> Result<Self> {
+        let mut hdr_buf = [0u8; HEADER_LEN];
+        reader
+            .read_exact(&mut hdr_buf)
+            .await
+            .context("Conexión cerrada o error leyendo cabecera CCRF")?;
+        let mut header = PacketHeader::decode(&hdr_buf)?;
+        if (header.flags & FLAG_ENCRYPTED) == 0 {
+            bail!("Se recibió un paquete sin cifrar en una sesión cifrada");
+        }
+        let mut ciphertext = vec![0u8; header.payload_len as usize];
+        reader
+            .read_exact(&mut ciphertext)
+            .await
+            .context("Error leyendo payload cifrado CCRF")?;
+        let plaintext = rx_cipher.decrypt(&ciphertext, &hdr_buf)?;
+        header.flags &= !FLAG_ENCRYPTED;
+        header.payload_len = plaintext.len() as u32;
+        Ok(Self {
+            header,
+            payload: plaintext,
+        })
+    }
+
     pub async fn write_to<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> Result<()> {
         let hdr = self.header.encode();
         writer.write_all(&hdr).await?;
         if !self.payload.is_empty() {
             writer.write_all(&self.payload).await?;
         }
+        writer.flush().await?;
+        Ok(())
+    }
+
+    pub async fn write_encrypted<W: AsyncWrite + Unpin>(
+        &self,
+        writer: &mut W,
+        tx_cipher: &mut CipherChannel,
+    ) -> Result<()> {
+        let wire_header = PacketHeader {
+            packet_type: self.header.packet_type,
+            flags: self.header.flags | FLAG_ENCRYPTED,
+            timestamp_us: self.header.timestamp_us,
+            payload_len: (self.payload.len() + AES_GCM_TAG_LEN) as u32,
+        };
+        let hdr_bytes = wire_header.encode();
+        let ciphertext = tx_cipher.encrypt(&self.payload, &hdr_bytes)?;
+        writer.write_all(&hdr_bytes).await?;
+        writer.write_all(&ciphertext).await?;
         writer.flush().await?;
         Ok(())
     }

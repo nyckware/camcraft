@@ -19,10 +19,14 @@ object CamCraftProtocol {
     const val TYPE_CONTROL_JSON: Byte = 3
     const val TYPE_PING: Byte = 4
     const val TYPE_PONG: Byte = 5
+    const val TYPE_AUTH_SERVER_HELLO: Byte = 6
+    const val TYPE_AUTH_CLIENT_HELLO: Byte = 7
+    const val TYPE_AUTH_RESULT: Byte = 8
 
     const val FLAG_KEYFRAME: Int = 0x01
     const val FLAG_CODEC_CONFIG: Int = 0x02
     const val FLAG_AUDIO_OPUS: Int = 0x04
+    const val FLAG_ENCRYPTED: Int = 0x80
 
     data class Packet(
         val type: Byte,
@@ -45,6 +49,61 @@ object CamCraftProtocol {
             out.write(packet.payload)
         }
         out.flush()
+    }
+
+    fun writeEncryptedPacket(
+        out: OutputStream,
+        packet: Packet,
+        txCipher: CamCraftCrypto.CipherChannel
+    ) {
+        val encryptedLen = packet.payload.size + CamCraftCrypto.AES_GCM_TAG_LEN
+        val hdr = ByteBuffer.allocate(HEADER_LEN).order(ByteOrder.BIG_ENDIAN)
+        hdr.put(MAGIC)
+        hdr.put(VERSION)
+        hdr.put(packet.type)
+        hdr.put((packet.flags or FLAG_ENCRYPTED).toByte())
+        hdr.put(0.toByte())
+        hdr.putLong(packet.timestampUs)
+        hdr.putInt(encryptedLen)
+        val hdrBytes = hdr.array()
+        val ciphertext = txCipher.encrypt(packet.payload, hdrBytes)
+        out.write(hdrBytes)
+        out.write(ciphertext)
+        out.flush()
+    }
+
+    fun readEncryptedPacket(
+        input: DataInputStream,
+        rxCipher: CamCraftCrypto.CipherChannel
+    ): Packet {
+        val hdrBytes = ByteArray(HEADER_LEN)
+        input.readFully(hdrBytes)
+        for (i in 0 until 4) {
+            if (hdrBytes[i] != MAGIC[i]) {
+                throw IllegalArgumentException("Magic CCRF inválido")
+            }
+        }
+        val buf = ByteBuffer.wrap(hdrBytes).order(ByteOrder.BIG_ENDIAN)
+        buf.position(4)
+        val ver = buf.get()
+        if (ver != VERSION) {
+            throw IllegalArgumentException("Versión CCRF no soportada: $ver")
+        }
+        val type = buf.get()
+        val flags = buf.get().toInt() and 0xFF
+        if ((flags and FLAG_ENCRYPTED) == 0) {
+            throw SecurityException("Paquete sin cifrar rechazado")
+        }
+        buf.get() // reserved
+        val ts = buf.long
+        val len = buf.int
+        if (len < CamCraftCrypto.AES_GCM_TAG_LEN || len > MAX_PAYLOAD_LEN) {
+            throw IllegalArgumentException("Tamaño de payload cifrado inválido: $len")
+        }
+        val ciphertext = ByteArray(len)
+        input.readFully(ciphertext)
+        val plaintext = rxCipher.decrypt(ciphertext, hdrBytes)
+        return Packet(type, flags and FLAG_ENCRYPTED.inv(), ts, plaintext)
     }
 
     fun readPacket(input: DataInputStream): Packet {
