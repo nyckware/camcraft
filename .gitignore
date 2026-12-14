@@ -1,7 +1,7 @@
-# Rust build artifacts (Cargo.lock se mantiene versionado para builds reproducibles del binario)
+# Rust
 /pc-app/target/
 
-# Android / Gradle build artifacts
+# Android / Gradle
 /android-app/.gradle/
 /android-app/build/
 /android-app/app/build/
@@ -14,20 +14,19 @@
 *.keystore
 *.jks
 
-# Herramientas locales de versionado/compilación y artefactos generados (no se suben)
-/release/
+# Windows build outputs
+/windows-vcam/*.obj
+/windows-vcam/*.dll
+/windows-vcam/*.lib
+/windows-vcam/*.exp
+/windows-vcam/*.pdb
 /dist/
-/scripts/build-deb.sh
-/scripts/build-rpm.sh
-/scripts/build-apk.sh
-/scripts/build-windows.sh
 
-# Claves y secretos: nunca deben subirse
-/github
-/github.pub
+# Claves y secretos
 id_ed25519*
 id_rsa*
 *.pem
+*.env
 
 # OS / Editor
 .DS_Store
